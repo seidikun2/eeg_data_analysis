@@ -8,6 +8,7 @@ import re
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import mne
 import numpy as np
@@ -68,80 +69,125 @@ def truth(series):
 
 def save_table(frame, path):
     path = Path(path)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    frame.to_csv(temp, index=False)
-    temp.replace(path)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            frame.to_csv(handle, index=False)
+        except BaseException:
+            handle.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def scan(root, control):
-    root = Path(root).resolve()
+    from acquisition_metadata import (
+        EDITABLE, acquisition_rows, block_type,
+        link_proposals, recording_metadata,
+    )
+
+    root, control = Path(root).resolve(), Path(control)
+    acquired = acquisition_rows(root, control)
+    old = pd.read_csv(control, keep_default_na=False, dtype=str) if control.exists() else pd.DataFrame()
+    if not old.empty and (old.run_id.duplicated().any() or old.signal_path.duplicated().any()):
+        raise ValueError("Identidade duplicada na tabela de controle.")
+    by_path = {r["signal_path"].replace(chr(92), "/"): r for r in old.to_dict("records")}
     rows = []
+    aliases = {}
+    seen_old = set()
     for signal in sorted(root.rglob("*_signal_*.csv")):
-        marker  = signal.with_name(signal.name.replace("_signal_", "_markers_"))
-        parts   = signal.relative_to(root).parts
-        project = project_name(signal)
-        subject = next((p for p in parts if re.fullmatch(r"[A-Za-z]{2,}\d+", p)), "UNKNOWN")
-        session = next((p for p in parts if re.fullmatch(r"S\d+", p, re.I)), "UNKNOWN")
-        block   = next((p for p in parts if re.match(r"^(im_treino|em_treino|online)(?:$|[_ -])",p,re.I)), "UNKNOWN")
-        text    = str(signal).lower()
-        kind    = "IM_treino" if block.lower().startswith("im_treino") else ("EM_treino" if block.lower().startswith("em_treino") else "online_definir")
-        if kind == "online_definir":
-            if any(s in text for s in ["sem_feedback", "no_feedback", "nofeedback", "without_feedback"]):
-                kind = "online_sem_feedback"
-            elif "feedback" in text:
-                kind = "online_com_feedback"
-        stamp = re.search(r"(\d{8}_\d{6})$", signal.stem)
-        stage = "train" if "train" in [p.lower() for p in parts] or "_train_" in signal.stem.lower() else ""
-        stamp = stamp.group(1) if stamp else signal.stem.split("_")[-1]
-        rows.append(dict(
-            run_id=(f"Italia_{subject}_{session}_{block}_{stage}_{stamp}" if project == "Italia" else f"{subject}_{session}_{block}_{stage}_{stamp}"), include=False,
-            project=project,
-            group="UNASSIGNED", subject=subject, session=session, block=block,
-            block_type=kind, stage=stage, stamp=stamp,
-            signal_path=signal.relative_to(root).as_posix(),
-            marker_path=marker.relative_to(root).as_posix(), available=marker.exists(),
-            bad_channels="", exclude_trials="", reason="", train_run_id="",
-        ))
+        relative = signal.relative_to(root).as_posix()
+        parts = signal.relative_to(root).parts
+        project = project_name(relative)
+        session_idx = next((i for i, part in enumerate(parts[:-1]) if re.fullmatch(r"S\d+", part, re.I)), None)
+        subject = parts[session_idx - 1] if session_idx and session_idx > 0 else "UNKNOWN"
+        session = parts[session_idx].upper() if session_idx is not None else "UNKNOWN"
+        block = next((part for part in parts[:-1] if block_type(part) != "UNKNOWN"), "UNKNOWN")
+        stamp = signal.stem.rsplit("_signal_", 1)[-1]
+        stage = "train" if "train" in [part.lower() for part in parts] or "_train_" in signal.stem.lower() else ""
+        previous = by_path.get(relative) or by_path.get(signal.as_posix()) or {}
+        metadata = recording_metadata(signal, acquired.get(signal.resolve(), {}))
+        marker = signal.with_name(signal.name.replace("_signal_", "_markers_"))
+        marker_path = metadata.get("marker_path") or previous.get("marker_path")
+        if marker_path:
+            candidate = (root / str(marker_path).replace(chr(92), "/")).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file():
+                marker = candidate
+        subject, session = metadata.get("subject") or subject, metadata.get("session") or session
+        block = metadata.get("block") or block
+        stamp = metadata.get("stamp") or stamp
+        stage = metadata.get("stage") or stage
+        kind = block_type(metadata.get("block_type") or block)
+        if kind == "online_definir" and metadata.get("feedback_condition"):
+            kind = block_type("online_" + str(metadata["feedback_condition"]))
+        if kind in {"UNKNOWN", "online_definir"}:
+            file_kind = block_type(signal.stem.split("_signal_", 1)[0])
+            if file_kind in BLOCKS:
+                kind = file_kind
+        prefix = "Italia_" if project == "Italia" else ""
+        generated = f"{prefix}{subject}_{session}_{block}_{stage}_{stamp}"
+        source_id = metadata.get("run_id") or previous.get("run_id")
+        rid = previous.get("run_id") or (prefix + str(source_id) if source_id else generated)
+        if source_id:
+            aliases[(project, str(source_id))] = rid
+        row = dict(include=False, group="UNASSIGNED", project=project, subject=subject, session=session,
+                   block=block, block_type=kind, stage=stage, stamp=stamp)
+        row.update({name: value for name, value in metadata.items()
+                    if name not in {"run_id", "block_type", "signal_path", "marker_path", "status", "available"}
+                    and value is not None and not isinstance(value, (list, dict))})
+        row.update({k: v for k, v in previous.items() if k not in {"available", "train_proposal", "cycle_proposal", "link_status"}})
+        if previous:
+            seen_old.add(previous["run_id"])
+            row["block_type"] = block_type(row["block_type"])
+        row.update(run_id=rid, signal_path=relative, marker_path=marker.relative_to(root).as_posix(),
+                   available=marker.is_file(), acquisition_status=metadata.get("status")
+                   or previous.get("acquisition_status") or previous.get("status", ""))
+        if row["block_type"] in {"online_com_feedback", "online_sem_feedback"} and not row.get("feedback_condition"):
+            row["feedback_condition"] = row["block_type"].removeprefix("online_")
+        for field in EDITABLE:
+            row.setdefault(field, "")
+        rows.append(row)
     if not rows:
         raise ValueError(f"Nenhum *_signal_*.csv encontrado em {root}.")
-    current = pd.DataFrame(rows)
-    if current.run_id.duplicated().any():
-        raise ValueError("run_id duplicado: nomes/timestamps ambíguos. Corrija a organização antes de indexar.")
-    control = Path(control)
-    if control.exists():
-        old = pd.read_csv(control, keep_default_na=False)
-        if old.run_id.duplicated().any():
-            raise ValueError("run_id duplicado na tabela de controle.")
-        if "project" not in old:
-            old["project"]=old.signal_path.map(project_name)
-        old = old.set_index("run_id")
-        for column in ["include", "group", "block_type", "bad_channels", "exclude_trials", "reason", "train_run_id"]:
-            if column in old:
-                current[column] = current.run_id.map(old[column]).fillna(current[column])
-        missing = old.loc[~old.index.isin(current.run_id)].reset_index()
-        if len(missing):
-            missing["available"] = False
-            current              = pd.concat([current, missing], ignore_index=True)
-    current["block_type"] = current.block_type.replace("online_definir", "online_com_feedback")
+    for row in rows:
+        if row["run_id"] not in seen_old and row["train_run_id"]:
+            row["train_run_id"] = aliases.get((row["project"], str(row["train_run_id"])), row["train_run_id"])
+    rows.extend({**r, "available": False} for r in old.to_dict("records") if r["run_id"] not in seen_old)
+    current = pd.DataFrame(rows).fillna("")
+    if current.run_id.duplicated().any() or current.run_id.str.contains(r"[/\\]").any():
+        raise ValueError("run_id duplicado ou inválido: revise os nomes e timestamps.")
     current["include"] = truth(current.include)
-    current            = current.sort_values(["subject", "session", "stamp"]).reset_index(drop=True)
+    current = link_proposals(current)
     control.parent.mkdir(parents=True, exist_ok=True)
     save_table(current, control)
     return current
 
 
-def selection(control, subjects=None, sessions=None, blocks=None, runs=None, projects=None):
-    frame = pd.read_csv(control, keep_default_na=False)
-    if frame.run_id.duplicated().any() or frame.run_id.astype(str).str.contains(r"[/\\]").any():
+def read_control(control):
+    from acquisition_metadata import block_type, link_proposals
+
+    frame = pd.read_csv(control, keep_default_na=False, dtype=str)
+    if frame.run_id.duplicated().any() or frame.run_id.str.contains(r"[/\\]").any() or frame.run_id.isin(["", ".", ".."]).any():
         raise ValueError("run_id deve ser único e não conter separadores de caminho.")
     if "project" not in frame:
         frame["project"] = frame.signal_path.map(project_name)
-    frame["block_type"] = frame.block_type.replace("online_definir", "online_com_feedback")
-    frame = frame[truth(frame.include) & frame.block_type.isin(BLOCKS)].copy()
+    frame["block_type"] = frame.block_type.map(block_type)
+    frame = link_proposals(frame)
+    return frame
+
+
+def selection(control, subjects=None, sessions=None, blocks=None, runs=None, projects=None):
+    from acquisition_metadata import chronological
+
+    frame = read_control(control)
+    frame = frame[truth(frame.include) & frame.block_type.isin([*BLOCKS, "online_definir"])].copy()
     for column, values in [("subject", subjects), ("session", sessions), ("block_type", blocks), ("run_id", runs), ("project", projects)]:
         if values:
             frame = frame[frame[column].isin(values)]
-    return frame.sort_values(["subject", "session", "stamp"]).reset_index(drop=True)
+    return chronological(frame)
 
 
 def trials_from_markers(markers, signal_end, duration):
@@ -189,6 +235,14 @@ def sample_clock(times, cfg):
     if not len(positive):
         raise ValueError("Sem progressão temporal para estimar a taxa de amostragem.")
     dt = float(np.median(positive))
+    if np.all(delta > 0):
+        for edge in np.flatnonzero(delta > 1.75 * dt):
+            if edge < 8 or edge + 9 >= len(delta):
+                continue
+            neighborhood = np.r_[delta[edge-8:edge], delta[edge+1:edge+9]]
+            if np.all(np.abs(neighborhood - dt) < .25 * dt):
+                raise ValueError(f"Lacuna de aquisição de {delta[edge]:.4f}s após amostra {edge}; "
+                                 "separe o registro antes de filtrar ou inferir uma timeline.")
     jitter = float(np.quantile(np.abs(delta / dt - 1), 0.99))
     drift  = float(np.max(np.abs(times - (times[0] + np.arange(len(times)) * dt))))
     irregular = bool(np.any(delta <= 0) or jitter > cfg["jitter_tolerance"]
@@ -278,6 +332,7 @@ def load_run(root, row, cfg):
         raise ValueError("Canais sem mapa: configure channel_names; canal extra só é ignorado se totalmente zerado (TRIGGER).")
     names = list(mapping[:len(cols)])
     source_sfreq, source_samples = sfreq, len(times)
+    source_peak_to_peak = dict(zip(names, np.ptp(data, axis=1) * 1e6))
     from scipy.signal import welch
     frequency,spectrum=welch(data,fs=sfreq,nperseg=min(len(times),round(4*sfreq)),axis=-1)
     total=spectrum[:,(frequency>=1)&(frequency<min(100,sfreq/2))].sum(axis=1)
@@ -318,13 +373,9 @@ def load_run(root, row, cfg):
     elif cfg["reference"] != "original":
         raise ValueError("reference deve ser average ou original.")
     trials   = trials_from_markers(markers, times[-1], cfg["attempt_duration"])
-    excluded = {int(v.strip()) for v in str(row.get("exclude_trials", "")).split(",") if v.strip()}
-    if excluded - set(trials.trial):
-        raise ValueError("exclude_trials contém IDs inexistentes (IDs começam em zero).")
-    trials["manual_exclusion"] = trials.trial.isin(excluded)
-    trials["valid"] &= ~trials.manual_exclusion
     trials["valid"] &= trials.attempt_start.between(times[0], times[-1])
-    qc = dict(source_line_noise_percent=source_line_noise, project=project, source_sfreq=source_sfreq, source_samples=source_samples, decimation=factor, ignored_zero_trigger=ignored_trigger, sfreq=sfreq, n_samples=len(times), duration_s=float(times[-1] - times[0]),
+    trials["manual_exclusion"] = False
+    qc = dict(source_line_noise_percent=source_line_noise, source_peak_to_peak_uv=source_peak_to_peak, project=project, source_sfreq=source_sfreq, source_samples=source_samples, decimation=factor, ignored_zero_trigger=ignored_trigger, sfreq=sfreq, n_samples=len(times), duration_s=float(times[-1] - times[0]),
               jitter_p99=jitter, timestamp_drift_s=drift, timing=timing, montage=montage, marker_bounds=marker_bounds, channels=names, bad_channels=bads,
               peak_to_peak_uv=dict(zip(names, np.ptp(data, axis=1) * 1e6)),
               std_uv=dict(zip(names, np.std(data, axis=1) * 1e6)),
@@ -332,7 +383,20 @@ def load_run(root, row, cfg):
               n_trials=len(trials), invalid_or_excluded=int((~trials.valid).sum()),
               inferred_pauses=int((trials.pause_source == "inferred").sum()),
               marker_counts=markers.label.value_counts().to_dict())
-    return Run(row, raw, clean, times, trials, qc)
+    return curate_trials(Run(row, raw, clean, times, trials, qc), row.get("exclude_trials", ""))
+
+
+def curate_trials(run, value):
+    from dataclasses import replace
+
+    trials = run.trials.copy()
+    excluded = {int(v.strip()) for v in str(value).split(",") if v.strip()}
+    if excluded - set(trials.trial):
+        raise ValueError("exclude_trials contém IDs inexistentes (IDs começam em zero).")
+    trials["manual_exclusion"] = trials.trial.isin(excluded)
+    trials["valid"] &= ~trials.manual_exclusion
+    qc = {**run.qc, "invalid_or_excluded": int((~trials.valid).sum())}
+    return replace(run, trials=trials, qc=qc)
 
 
 def make_epochs(run, cfg):

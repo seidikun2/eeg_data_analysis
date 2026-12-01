@@ -29,7 +29,7 @@ def stacked_snapshot(run, seconds=20):
     arrays = [r.get_data(picks=picks, start=start, stop=start + width) * 1e6 for r in [run.raw, run.clean]]
     arrays = [a - np.median(a, axis=1, keepdims=True) for a in arrays]
     limit = robust_limit(arrays, 99.5)
-    offset = np.arange(len(picks))[::-1] * 1.3 * limit
+    offset = np.arange(len(picks))[::-1] * 1.1 * limit
     fig, ax = plt.subplots(figsize=(16, max(6, .48 * len(picks))), layout='constrained')
     stride = max(1, len(times) // 3500)
     for data, color, label in zip(arrays, ['#777777', '#D62728'], ['Antes · cinza', 'Depois · vermelho']):
@@ -41,8 +41,29 @@ def stacked_snapshot(run, seconds=20):
     ax.set(yticks=offset, yticklabels=names, ylim=(-limit, offset[0] + limit), xlabel='Tempo desde início do bloco (s)',
            title=f'Snapshot central · {width/run.raw.info["sfreq"]:.1f} s · escala comum ±{limit:.1f} µV por canal')
     ax.legend(loc='upper right')
-    ax.text(0, -.12, f'Offsets entre canais: {1.3*limit:.1f} µV. Mediana removida só na exibição; extremos acima de P99,5 omitidos no desenho.', transform=ax.transAxes, fontsize=11)
+    ax.text(0, -.12, f'Offsets entre canais: {1.1*limit:.1f} µV. Mediana removida só na exibição; extremos acima de P99,5 omitidos no desenho.', transform=ax.transAxes, fontsize=11)
     return fig
+
+
+def erp_baseline(data_uv, times, sfreq, trial, cfg):
+    """Report temporal support and amplitude checks for the exact ERP reference."""
+    mode = cfg.get("erp_baseline_mode", "attention")
+    if mode == "attention":
+        start = trial.attention_start - trial.attempt_start + .1
+        end = trial.stimulus_start - trial.attempt_start - .1
+    else:
+        start, end = cfg["baseline"]
+    mask = (times >= start) & (times <= end)
+    duration = int(mask.sum()) / sfreq
+    reason = ""
+    if not (times[0] <= start < end <= times[-1]) or duration < .5:
+        reason = "Suporte temporal de baseline inferior a 500 ms ou intervalo fora da época."
+    else:
+        amplitudes = np.ptp(data_uv[:, mask], axis=1)
+        if np.any(amplitudes > cfg["reject_uv"]) or np.any(amplitudes < cfg["flat_uv"]):
+            reason = "Amplitude ou flatness fora dos critérios de baseline."
+    return mask, dict(trial=int(trial.trial), baseline_start_s=start, baseline_end_s=end,
+                      duration_s=duration, valid=not reason, mode=mode, reason=reason)
 
 
 def epoch_panels(epochs, cfg, power=False):
@@ -62,19 +83,14 @@ def epoch_panels(epochs, cfg, power=False):
                 data = part.data[:, picks][:, :, mask].mean(axis=2) * 100
             else:
                 data = part.get_data(picks=picks) * 1e6
-                if cfg.get('erp_baseline_mode','attention')=='attention':
-                    for i,row in enumerate(part.metadata.itertuples()):
-                        start,end=row.attention_start-row.attempt_start+.1,row.stimulus_start-row.attempt_start-.1
-                        mask=(part.times>=start)&(part.times<=end)
-                        if mask.sum()/part.info['sfreq']<.5:
-                            data[i]=np.nan
-                        else:
-                            data[i]-=data[i,:,mask].mean(axis=0)[:,None]
-                else:
-                    baseline = (part.times >= cfg['baseline'][0]) & (part.times <= cfg['baseline'][1])
-                    data -= data[:, :, baseline].mean(axis=-1, keepdims=True)
+                for i, trial in enumerate(part.metadata.itertuples()):
+                    mask, audit = erp_baseline(data[i], part.times, part.info["sfreq"], trial, cfg)
+                    if audit["valid"]:
+                        data[i] -= data[i][:, mask].mean(axis=-1, keepdims=True)
+                    else:
+                        data[i] = np.nan
             matrices.append(data)
-        limit = robust_limit([np.nanmean(m,axis=0) for m in matrices], 99)
+        limit = robust_limit([np.nanmean(m,axis=0) for m in matrices], 100 if power else 99)
         trial_limit = robust_limit(np.concatenate([m[:, 0].ravel() for m in matrices]),99)
         offsets = np.arange(len(picks))[::-1] * limit * 2.5
         for ci, (cls, data) in enumerate(zip(classes, matrices)):

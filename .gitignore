@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 analysis_outputs/
 *.egg-info/
+
+.checkpoints/
+.pending-report-*/

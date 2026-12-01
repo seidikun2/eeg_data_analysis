@@ -155,6 +155,7 @@ def test_online_requires_prior_included_calibration(tmp_path):
     online               = included.iloc[0].copy()
     online["stamp"]      = "20260101_130000"
     online["block_type"] = "online_com_feedback"
+    online["train_run_id"] = included.iloc[0].run_id
     assert calibration_row(online, included).run_id == included.iloc[0].run_id
     online["stamp"] = "20260101_110000"
     with pytest.raises(ValueError, match="anterior"):
@@ -169,13 +170,13 @@ def test_clock_reset_refused():
         sample_clock(times, quick_config())
 
 
-def test_legacy_online_is_feedback(tmp_path):
+def test_legacy_online_without_feedback_metadata_needs_review(tmp_path):
     control = synthetic(tmp_path, n=4)
     frame = pd.read_csv(control)
     frame["block_type"] = "online_definir"
     frame.to_csv(control, index=False)
-    assert selection(control).block_type.eq("online_com_feedback").all()
-    assert scan(tmp_path, control).block_type.eq("online_com_feedback").all()
+    assert selection(control).block_type.eq("online_definir").all()
+    assert scan(tmp_path, control).block_type.eq("online_definir").all()
 
 
 @pytest.mark.parametrize("chunks", [False, True])
@@ -500,7 +501,10 @@ def test_session_screening_repetitions_and_online_channel_loss(tmp_path):
         path.rename(path.with_name(path.name.replace('120000','130000')))
     indexed=scan(tmp_path,control)
     indexed['include']=True
-    indexed.loc[indexed.block_type=='online_com_feedback','bad_channels']='C3'
+    online_row = indexed.block_type == "online_com_feedback"
+    indexed.loc[online_row, "bad_channels"] = "C3"
+    linked = indexed[(indexed.block_type == "IM_treino") & indexed.stamp.str.endswith("123000")].iloc[0]
+    indexed.loc[online_row, "train_run_id"] = linked.run_id
     indexed.to_csv(control,index=False)
     cfg=quick_config()
     cfg['classifiers']=['lda','svm_linear']
@@ -512,16 +516,18 @@ def test_session_screening_repetitions_and_online_channel_loss(tmp_path):
     assert progress[-1]==(4,4,0)
     assert all(p[2]>=0 for p in progress)
     screening=next(r for r in results if r['block_type']=='EM_treino')
-    assert not screening['classification']
+    assert all(m['status'] == 'ok' and m['validation'] == 'nested_trial_cv' for m in screening['classification'])
     test=next(r for r in results if r['block_type']=='online_com_feedback')
-    assert all(m['status']=='ok' and m['validation']=='prior_calibration_proxy' for m in test['classification'])
-    assert all('123000' in m['train_source'] for m in test['classification'])
+    assert all(metric["status"] == "ok" for metric in test["classification"])
+    assert {metric["validation"] for metric in test["classification"]} == {"nested_trial_cv", "prior_calibration_proxy"}
+    assert all("123000" in metric["train_source"] for metric in test["classification"]
+               if metric["validation"] == "prior_calibration_proxy")
     assert test['bad_channels']==['C3']
     assert all(r['total_epochs']==8 for r in results)
     session=output/'session_Brasil_AB01_S1.html'
     assert session.exists() and 'Performance junto à qualidade' in session.read_text()
     comparison=pd.read_csv(output/'comparison_runs.csv')
-    assert comparison.run_id.nunique()==3  # both IM repetitions and online, no EM classifier
+    assert comparison.run_id.nunique() == 4  # per-block CV includes EM and online
     for result in results:
         assert (output/result['run_id']/'check.html').exists()
     import json
@@ -567,11 +573,15 @@ def test_display_preserves_samples_and_absolute_psd_units(tmp_path):
 def test_quality_alerts_are_descriptive_and_preserve_exclusions(tmp_path):
     import matplotlib.pyplot as plt
     from analyze import quality_checks
-    control=synthetic(tmp_path,n=4)
-    cfg=quick_config()
-    run=load_run(tmp_path,selection(control).iloc[0],cfg)
-    _,_,audit=make_epochs(run,cfg)
-    run.raw._data[0]=0
+    control = synthetic(tmp_path, n=4)
+    cfg = quick_config()
+    row = selection(control).iloc[0]
+    signal_path = tmp_path / row.signal_path
+    signal = pd.read_csv(signal_path)
+    signal["ch1"] = 0.0
+    signal.to_csv(signal_path, index=False)
+    run = load_run(tmp_path, row, cfg)
+    _, _, audit = make_epochs(run, cfg)
     bads=list(run.raw.info['bads'])
     quality,fig=quality_checks(run,audit,cfg)
     assert quality.near_constant.iloc[0]

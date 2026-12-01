@@ -333,45 +333,61 @@ def calibrated(params, X, meta, cfg):
     return model.fit(X, meta.target)
 
 
-def evaluate(run, cfg, protocol, accepted, training=None):
-    datasets, invalid        = prepare(run, cfg, protocol, accepted, require_cv=training is None)
+def deployment_selection(train_sets, cfg):
+    fixed = fixed_parameter_cv(train_sets, cfg) if cfg.get("fixed_parameter_cv", True) else []
+    if not fixed:
+        index, _ = choose(train_sets, set(train_sets[0][2].trial), cfg)
+        return index, fixed
+    scores = {}
+    for record in fixed:
+        scores.setdefault(record["candidate_id"], []).append(record)
+    valid = {cid: np.mean([r["balanced_accuracy"] for r in part])
+             for cid, part in scores.items() if all(r["status"] == "ok" for r in part)}
+    if not valid:
+        raise ValueError("Nenhuma parametrização completou todos os folds da CV fixa.")
+    best_id = max(valid, key=valid.get)
+    return next(i for i, (params, _, _) in enumerate(train_sets) if parameter_id(params) == best_id), fixed
+
+
+def fit_transfer(train_run, train_accepted, cfg, protocol):
+    train_sets, invalid = prepare(train_run, cfg, protocol, train_accepted, require_cv=True)
+    index, fixed = deployment_selection(train_sets, cfg)
+    params, _, meta = train_sets[index]
+    rest_source = meta.rest_source.iloc[0]
+    model = final_model(train_run, train_accepted, cfg, protocol, params, rest_source)
+    return model, params, fixed, invalid, rest_source, set(meta.trial)
+
+
+def evaluate(run, cfg, protocol, accepted, training=None, *, fitted_transfer=None):
     records, folds, searches, timelines = [], [], [], []
+    experimental = cfg["pipelines"] == ["tgsp"] and cfg.get("classifiers", ["svm_rbf"]) == ["svm_rbf"]
     if training is None:
-        base_meta  = datasets[0][2]
-        splits     = trial_splits(base_meta, cfg["outer_folds"], cfg["seed"])
+        datasets, invalid = prepare(run, cfg, protocol, accepted, require_cv=True)
+        base_meta = datasets[0][2]
+        splits = trial_splits(base_meta, cfg["outer_folds"], cfg["seed"])
         partitions = [(set(base_meta.trial.iloc[tr]), set(base_meta.trial.iloc[te])) for tr, te in splits]
         train_sets = datasets
+        deployment_index, fixed_cv = deployment_selection(train_sets, cfg)
+        deployed_params = train_sets[deployment_index][0]
+        evaluated_trials = set(base_meta.trial)
     else:
-        train_run, train_accepted = training
-        source                    = datasets[0][2].rest_source.iloc[0]
-        train_sets, invalid_train = prepare(train_run, cfg, protocol, train_accepted, source, require_cv=True)
-        invalid += invalid_train
-        partitions = [(set(train_sets[0][2].trial), set(datasets[0][2].trial))]
-    fixed_cv = fixed_parameter_cv(train_sets, cfg) if cfg.get("fixed_parameter_cv", True) else []
-    if fixed_cv:
-        scores={}
-        for record in fixed_cv:
-            scores.setdefault(record['candidate_id'],[]).append(record)
-        valid={cid:np.mean([r['balanced_accuracy'] for r in part]) for cid,part in scores.items() if all(r['status']=='ok' for r in part)}
-        if not valid:
-            raise ValueError('Nenhuma parametrização completou todos os folds da CV fixa.')
-        best_id=max(valid,key=valid.get)
-        deployment_index=next(i for i,(params,_,_) in enumerate(train_sets) if parameter_id(params)==best_id)
-    else:
-        deployment_index,_=choose(train_sets,set(train_sets[0][2].trial),cfg)
-    evaluated_trials = set(datasets[0][2].trial)
+        fitted_transfer = fitted_transfer if fitted_transfer is not None else fit_transfer(*training, cfg, protocol)
+        model, deployed_params, fixed_cv, invalid, rest_source, train_trials = fitted_transfer
+        _, target_meta = windows(run, cfg, deployed_params, protocol, accepted, rest_source=rest_source)
+        if set(target_meta.target) != set(PROTOCOLS[protocol]):
+            raise ValueError("Classes ausentes no teste online para a parametrização treinada.")
+        evaluated_trials = set(target_meta.trial)
+        partitions = [(train_trials, evaluated_trials)]
     extra_context = sorted(set(accepted) - evaluated_trials)
     for fold, (train_trials, test_trials) in enumerate(partitions):
-        index, search    = choose(train_sets, train_trials, cfg) if training is None else (deployment_index, fixed_cv)
-        params, Xtr, mtr = train_sets[index]
-        tr               = np.flatnonzero(mtr.trial.isin(train_trials))
-        model            = (calibrated(params, Xtr[tr], mtr.iloc[tr].reset_index(drop=True), cfg) if training is None
-                            else final_model(train_run, train_accepted, cfg, protocol, params, train_sets[0][2].rest_source.iloc[0]))
         if training is None:
+            index, search = choose(train_sets, train_trials, cfg)
+            params, Xtr, mtr = train_sets[index]
+            tr = np.flatnonzero(mtr.trial.isin(train_trials))
+            model = calibrated(params, Xtr[tr], mtr.iloc[tr].reset_index(drop=True), cfg)
             Xte, mte = Xtr, mtr
         else:
-            Xte, mte = windows(run, cfg, params, protocol, accepted,
-                               rest_source=datasets[0][2].rest_source.iloc[0])
+            params, search, mte = deployed_params, fixed_cv, target_meta
             filtered,_,size = block_windows(run,cfg,params)
             starts=np.rint((mte.start_abs.to_numpy()-run.times[0])*run.raw.info['sfreq']).astype(int)
             Xte=np.stack([filtered[:,:,first:first+size] for first in starts])
@@ -385,7 +401,8 @@ def evaluate(run, cfg, protocol, accepted, training=None):
             frame[f"p_{cls}"] = proba[:, j]
         records.append(frame)
         context_trials = set(test_trials) | {trial for i, trial in enumerate(extra_context) if i % len(partitions) == fold}
-        context, context_meta = continuous_windows(run, cfg, params, context_trials)
+        context, context_meta = (continuous_windows(run, cfg, params, context_trials)
+                                 if experimental and training is None else (None, None))
         if context is not None:
             context_meta["context_only"] = ~context_meta.trial.isin(test_trials)
             context_proba = model.predict_proba(context)
@@ -418,12 +435,14 @@ def evaluate(run, cfg, protocol, accepted, training=None):
         _timeline=pd.concat(timelines, ignore_index=True).to_dict("records") if timelines else [],
         preprocessing="causal Butterworth ordem 4 por trial; referência conforme config; canais ruins excluídos",
     )
-    # A fixed deployment model is selected using training data only.
-    deployed_params = train_sets[deployment_index][0]
-    source_run, source_accepted = training if training is not None else (run, accepted)
-    deployed_model = model if training is not None else final_model(source_run, source_accepted, cfg, protocol, deployed_params, train_sets[0][2].rest_source.iloc[0])
-    role = "online_test_prior_IM_treino" if training is not None else "in_sample_IM_treino_not_validation"
-    continuous = full_block_prediction(deployed_model, run, cfg, deployed_params, role)
+    continuous, role = pd.DataFrame(), "não gerada para esta avaliação"
+    if experimental and training is not None:
+        role = "online_test_prior_IM_treino"
+        continuous = full_block_prediction(model, run, cfg, deployed_params, role)
+    elif experimental and run.row.get("block_type", "IM_treino") == "IM_treino":
+        role = "in_sample_IM_treino_not_validation"
+        deployed_model = final_model(run, accepted, cfg, protocol, deployed_params, train_sets[0][2].rest_source.iloc[0])
+        continuous = full_block_prediction(deployed_model, run, cfg, deployed_params, role)
     summary.update(fixed_parameter_cv=fixed_cv, deployment_params=deployed_params,
                    continuous_role=role, _continuous_timeline=continuous.to_dict("records"))
     return summary, predictions, phase

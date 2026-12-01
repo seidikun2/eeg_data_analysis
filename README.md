@@ -15,10 +15,26 @@ Dados e relatórios permanecem locais. Não versionar gravações ou identifica�
 
 ## Fluxo
 
-1. **Controle dos dados:** escolher raiz, atualizar índice, revisar `include`, tipo de bloco, canais/trials excluídos e fonte de treino.
-2. **Verificar qualidade:** conferir arquivos, timestamps, marcadores, épocas, baseline e viabilidade da CV.
-3. **Produzir relatório:** selecionar protocolos, TGSP/CSP e classificadores. Uma única área avançada reúne janelas, offsets, bancos de bandas, C/gamma, orçamento, baseline e decimação.
-4. **Consultar resultados:** baixar check individual, sessão ou ZIP completo. Extrair o ZIP e abrir `index.html` para preservar os links.
+1. **Controle dos dados** — informe a raiz, atualize o índice e revise inclusão, bloco, comentário, ciclo, repetição, canais/trials excluídos e fonte de treino.
+2. **Verificar qualidade** — confira arquivos, timestamps, marcadores, épocas, baseline e viabilidade da CV por bloco.
+3. **Produzir relatório** — selecione protocolos, TGSP/CSP e classificadores. A área avançada reúne janelas, offsets, bancos de bandas, C/gamma, orçamento, baseline e decimação.
+4. **Consultar resultados** — abra os HTMLs gravados ou baixe o ZIP completo. Passe a pasta de saída mesmo quando os CSVs originais estiverem em outro volume. Extraia o ZIP e abra `index.html` para preservar os links.
+
+Uma execução bem-sucedida publica um novo catálogo em `<saída>/<timestamp>/`. Os catálogos
+anteriores ficam disponíveis. Reexecute o mesmo comando com a mesma pasta de saída para retomar
+uma análise interrompida ou atualizar a apresentação após editar comentários. Pré-processamento,
+épocas, qualidade, ERP, espectros, ERD, PCA, ajuste do IM e avaliação têm checkpoints locais.
+As chaves registradas em `parameters_qc.json` incluem hashes dos arquivos de entrada, dependências
+entre etapas, parâmetros efetivos, código e versões das bibliotecas. Comentários ficam na apresentação.
+Exclusões de trials invalidam as épocas e análises dependentes. Parâmetros de modelo invalidam
+a avaliação correspondente. Uma alteração na geometria comum de canais pode exigir um novo ajuste
+do IM. O catálogo só fica visível após a gravação final. Checkpoints incompletos são ignorados ao retomar.
+
+A opção `--force` ou o controle equivalente em **Produzir relatório** recalcula os checkpoints
+da seleção. `--cache-dir` permite escolher outro diretório. O padrão é `<saída>/.checkpoints/`.
+Use somente um cache local de confiança. Os checkpoints usam serialização Python para objetos
+MNE e estimadores e podem conter sinal pré-processado. Mantenha cache, índices, relatórios e
+gravações fora do Git.
 
 A estimativa inicial de duração é **heurística**, baseada no número de registros, candidatos, protocolos e folds. Após cada registro, o tempo restante é recalculado pelo custo médio observado. Duração, canais e carga da máquina alteram a precisão; o primeiro registro pode demorar mais. Modelos não são ajustados no check de qualidade.
 
@@ -32,7 +48,7 @@ dados/
   Projeto Italia/AB01/S1/EM_treino/..._signal_20260101_110000.csv
 ```
 
-Cada sinal requer seu par `_markers_`. Repetições têm timestamps diferentes e permanecem separadas; pastas como `IM_treino_2` também são reconhecidas. Não se unem sujeitos, sessões ou repetições para produzir uma média de performance. O projeto participa da identidade; a seleção automática de calibração nunca atravessa projetos.
+Cada sinal requer seu par `_markers_`. Repetições têm timestamps diferentes e permanecem separadas; pastas como `IM_treino_2` também são reconhecidas. O catálogo mantém cada registro e o painel de grupo explicita a agregação por sujeito. O projeto participa da identidade; a seleção automática de calibração nunca atravessa projetos.
 
 Sinal: `lsl_time_s`, `ch1`…`chN`. Marcadores: `lsl_time_s`, `label` (ATTENTION, condição `_MI_STIM`, ATTEMPT, PAUSA/PAUSE/REST). A raiz antiga sem pasta de projeto continua sendo Brasil.
 
@@ -48,13 +64,37 @@ FC4 C5 C1 C2 C6 CP3 CP4 P5 P1 P2 P6 FT7 FT8 TP7 TP8
 
 Um canal além do mapa só é descartado como possível TRIGGER se estiver **inteiramente zerado**; a decisão fica no QC. Um extra não zerado ou sem identificação bloqueia a leitura, em vez de inventar um nome. Para outro arranjo, forneça `channel_names` no JSON. Menos canais pressupõe os primeiros N dessa lista; se houve remoção/reordenação física, forneça a lista exata. A montagem usa `colin27_1020`, com fallback `standard_1020` em versões anteriores do MNE.
 
-O índice preserva decisões manuais e mantém registros ausentes como indisponíveis. `include`, `block_type`, `group`, `bad_channels`, `exclude_trials`, `reason` e `train_run_id` são editáveis. Novos registros começam excluídos. IDs de trials começam em zero. Não se excluem canais automaticamente nem se aumentam limiares para fazer um teste passar.
+### Metadados, comentários e ciclos
+
+O índice importa o `dataset_index.csv` de aquisição do **new-real-time-bci** e os JSONs ao lado
+de cada `*_signal_*.csv`. A tabela pode estar na raiz dos dados ou na subpasta do projeto.
+A importação associa o registro por caminho, mantém o identificador de origem, registra condição
+de feedback, etapa, horários, integridade, interrupções e comentário, e mantém campos adicionais
+do catálogo. Em conflitos iniciais de comentário, vale o mais recente segundo `comment_updated_at`.
+Uma atualização mantém as decisões da tabela local e marca arquivos ausentes como indisponíveis.
+Registros sem decisão de inclusão começam excluídos. IDs de trials começam em zero.
+
+A sessão é organizada por projeto → sujeito → sessão → ciclo → bloco → repetição/registro.
+O primeiro ciclo pode conter EM → IM → online. Ciclos seguintes podem começar em IM.
+A ordem vem da aquisição quando disponível para a sessão inteira e dos timestamps nos demais casos.
+Um IM repetido é um registro distinto. Um par de condições de feedback seguido por novo IM
+sugere um novo ciclo, sempre marcado para revisão. O rótulo histórico `_PCA` segue o formato da
+aquisição e representa `com_feedback`. Para um bloco online sem condição explícita, revise
+`online_definir` diretamente na tabela.
+
+Revise `cycle` e `train_run_id` no controle. Um ciclo confirmado e um único IM elegível permitem
+uma associação identificada como proposta. Com ciclo desconhecido, confirme `train_run_id`.
+Se houver múltiplos IM compatíveis, escolha explicitamente o registro. Vínculos exigem IM
+incluído, disponível e anterior, no mesmo projeto, sujeito e sessão, sem conflito com ciclo
+ou etapa de aquisição conhecidos. `train_proposal` e `link_status` explicam a decisão.
 
 ## Relatórios
 
 - `index.html`: geral com épocas **totais, elegíveis, aceitas, rejeitadas e excluídas**, qualidade, BACC, CV de parametrizações fixas, com figuras por janela, offset, bandas e modelo. Cada sujeito e cada repetição têm painéis próprios. Protocolos como `left_right` e `reststim_move` aparecem lado a lado quando selecionados.
-- `session_<projeto>_<sujeito>_<sessão>.html`: sessão completa; qualidade e performance lado a lado na tabela, seguida dos registros completos, mantendo as repetições. EM_treino é screening de movimento; IM_treino treina; blocos online testam.
-- `<run_id>/check.html`: check individual com informações básicas, processamento, qualidade e snapshot. `<run_id>/report.html` preserva a inspeção completa incorporada à sessão.
+- `session_<projeto>_<sujeito>_<sessão>.html`: sessão completa; qualidade e performance lado a lado na tabela, com registros excluídos, comentários, repetições, disponibilidade eletrofisiológica e links para os relatórios completos.
+- `subject_<projeto>_<sujeito>.html` reúne as sessões do sujeito.
+- `group.html` mostra um ponto por sujeito e combinação, usando a mediana das repetições e sessões compatíveis. O losango é a mediana dos sujeitos. A separação inclui projeto, grupo, montagem, bloco, etapa de aquisição, protocolo e avaliação; os valores por registro ficam em `comparison_runs.csv`.
+- `<run_id>/check.html`: check individual com informações básicas, processamento, qualidade e snapshot. `<run_id>/report.html` preserva a inspeção completa por registro.
 - `comparison.html`: entrada de compatibilidade que redireciona ao geral.
 
 O snapshot mostra até **20 s do meio do bloco**, com canais em offset e escala comum em µV: antes cinza, depois vermelho. Apenas a mediana visual é removida. O desenho usa P99,5 para não ser dominado por extremos; valores fora do enquadramento não são alterados nos dados ou no QC. ERP e ERD têm classes separadas e escala comum entre canais. ERD/ERS mostra a linha zero em cada offset, sem mapa de trials de um único canal. A figura conjunta de épocas antes/depois não aparece na apresentação; `epoch_audit.csv` mantém a auditoria de rejeição; com inspeção detalhada, `epoch_audit.png` guarda a figura fora do HTML. O batch não apresenta tendências ERD/ERS; `erd_subjects.csv` mantém os valores por trial.
@@ -69,7 +109,7 @@ Eletrofisiologia: MNE FIR offline 0,5–45 Hz, notch opcional, referência médi
 
 `analysis_decimation="auto"` usa um em cada dois pontos a partir de 250 Hz, após antialias Butterworth **causal** de ordem 8. Isso evita aliasing de frequências acima do novo Nyquist. `1` desativa; `2` força, desde que `h_freq` caiba no novo Nyquist. Taxas de origem/análise e fator ficam no relatório/QC; marcadores continuam no relógio original. A análise passa a usar o sinal antialiasado, inclusive nos snapshots; a triagem de ruído de rede usa o sinal de aquisição.
 
-Por padrão, ERP e ERD referenciam **ATTENTION marcado**, do início de ATTENTION +100 ms até STIMULUS −100 ms, exigindo pelo menos 500 ms dentro do EEG. ERP é descritivo; ERD é normalizado por trial antes da média. ERD usa também critérios de amplitude/flatness no contexto da baseline. ATTENTION não é repouso fisiológico: a interpretação é mudança em relação ao estado de atenção, não em relação à PAUSA.
+Por padrão, ERP e ERD referenciam **ATTENTION marcado**, do início de ATTENTION +100 ms até STIMULUS −100 ms, exigindo pelo menos 500 ms dentro do EEG. ERP é descritivo. ERD é normalizado por trial antes da média. Ambos auditam amplitude e flatness na baseline. O ERD também registra a potência de referência, sinaliza razões abaixo de 1% da mediana da época e conserva valores extremos definidos. ATTENTION não é repouso fisiológico: a interpretação é mudança em relação ao estado de atenção, não em relação à PAUSA.
 
 É possível selecionar `erd_baseline_mode="preceding_pause"` (até 1,5 s na PAUSA anterior, margens de 250 ms) ou `"fixed"` (intervalo `baseline` do JSON, exigido dentro de PAUSA). Isso explica intervalos como −5 a −3,5 s: eram escolhidos na PAUSA anterior, não um deslocamento dos marcadores. A referência e os intervalos ficam explícitos no processamento/topografia; auditoria por trial em `baseline_audit.csv` e `erp_baseline_audit.csv`, sem tabela extensa na tela. Baseline inválida não é substituída silenciosamente por outra fase.
 
@@ -82,18 +122,24 @@ TGSP = OAS → espaço tangente Riemann → StandardScaler. CSP usa regularizaç
 Há resultados com papéis distintos:
 
 1. **CV com parâmetros fixos:** cada candidato mantém janela, offset, bandas, features e classificador em todos os folds. Os mesmos conjuntos de trials são usados para todos os candidatos. Relatório geral mostra pontos por fold, boxplot quando há vários folds e média em losango. Janela fica no eixo x, offset nos painéis; bandas, features e hiperparâmetros distinguem condições sem linhas conectando-as. A chave comum aparece uma única vez em apêndice recolhido e em `parameter_combinations.csv`. A melhor média seleciona o modelo fixo de implantação. Esse resultado **é usado na seleção**; não é uma estimativa independente após escolher o melhor candidato.
-2. **CV aninhada no IM_treino:** busca interna e avaliação externa separadas. O parâmetro escolhido pode variar por fold externo porque cada treino é diferente. Ela continua como estimativa separada da estratégia de seleção, não substitui a comparação de parâmetros fixos.
-3. **Online:** uma parametrização é escolhida usando apenas IM_treino anterior, ajustada no treino e aplicada ao bloco online. Métricas online e timeline usam o mesmo modelo fixo e o mesmo processamento causal. A fonte de treino fica registrada. Sem `train_run_id`, usa-se a calibração incluída mais recente da mesma sessão/projeto/sujeito, anterior pelo timestamp. Como não se conhece necessariamente o modelo efetivamente usado na aquisição, esse teste continua identificado como **proxy de calibração anterior**.
+2. **CV aninhada independente por bloco:** EM, IM e online têm busca interna e avaliação externa separadas. O parâmetro escolhido pode variar por fold externo porque cada treino é diferente. Ela continua como estimativa separada da estratégia de seleção, não substitui a comparação de parâmetros fixos.
+3. **Online:** uma parametrização é escolhida usando apenas IM_treino anterior, ajustada no treino e aplicada ao bloco online. Métricas online e timeline usam o mesmo modelo fixo e o mesmo processamento causal. A fonte de treino fica registrada. A tabela audita a origem. A busca e calibração usam os dados do IM vinculado. O teste online é avaliado com os parâmetros e a definição de classes já fixados no treino. Como não se conhece necessariamente o modelo efetivamente usado na aquisição, esse teste continua identificado como **proxy de calibração anterior**.
 
 Todos os splits e a calibração sigmoid separam **trials inteiros**. Janelas internas não são replicações independentes. Transformações aprendidas são ajustadas no treino. Candidatos precisam das classes e suporte temporal; falhas não são transformadas em resultados aprovados.
 
-A timeline do modelo fixo processa o **sinal completo**, por janelas causais, inclusive antes/entre/depois das épocas; começa após a primeira janela completa, sem inventar suporte anterior. No IM_treino, a curva usa o modelo ajustado nesses dados e aparece como **in-sample, não validação**. Predições out-of-fold são exportadas separadamente. No online, a curva é de teste em bloco distinto. ATTEMPT é sombreado com classe e ID; as curvas alinhadas vêm dessa mesma timeline. Suavização causal é apenas visual; métricas e probabilidades exportadas não são suavizadas. Falhas de aquisição ainda exigem o check de timestamps; não se inventam amostras ausentes.
+A timeline do modelo fixo processa o **sinal completo**, por janelas causais, inclusive antes/entre/depois das épocas; começa após a primeira janela completa, sem inventar suporte anterior. No IM_treino, a curva usa o modelo ajustado nesses dados e aparece como **in-sample, não validação**. Predições out-of-fold são exportadas separadamente. No online, a curva é de teste em bloco distinto. ATTEMPT é sombreado com classe e ID; as curvas alinhadas vêm dessa mesma timeline. Suavização causal é apenas visual; métricas e probabilidades exportadas não são suavizadas. O check registra correções de relógio. Uma lacuna detectada no fluxo de timestamps uniformes bloqueia o processamento daquele registro para preservar a descontinuidade.
 
 ## PCA exploratório em teste
 
 Usa vetores **tangentes TGSP**: covariâncias OAS → referência Riemann → scaler → PCA. A referência, o scaler e o PCA são ajustados **somente no treino**; dados de teste são projetados por essas mesmas transformações. Isso mantém uma representação reproduzível, em vez de ajustar uma redução nova no teste.
 
 São usadas janelas reais de até 1 s, passo 250 ms, dentro de `active`. É uma expansão de observações dependentes, sem gerar pontos sintéticos e sem aumentar o número de trials independentes. No IM/EM, há um split estratificado por trial; no online, usa-se IM_treino anterior. Poucos trials ou falta de canais comuns produzem indisponibilidade explícita.
+
+O WAP compara a geometria sem alinhamento com recentragem usando uma calibração inicial
+separada do teste. Neste projeto a pergunta é como os trials se distribuem sob uma referência
+aprendida no treino. O proxy IM → online é avaliado sem adaptar a representação aos dados online.
+O PCA é descritivo e usa épocas eletrofisiológicas, enquanto as métricas do modelo usam janelas
+com filtragem causal.
 
 Hover informa classe, trial e início da janela; cores saturadas identificam as classes. Não há linhas ligando janelas nem KDE. A legenda isola os pontos, o centroide e a elipse da classe. Centroide e covariância dão o mesmo peso total a cada trial, independentemente da quantidade de janelas. A elipse de um desvio-padrão descreve dispersão; não é intervalo de confiança de observações independentes. Com menos de três trials ou covariância singular, a elipse é omitida. `pca_windows.csv` registra os papéis e IDs; `pca_model.json` registra transformações e origem.
 
@@ -102,7 +148,9 @@ Hover informa classe, trial e início da janela; cores saturadas identificam as 
 ```bash
 python analyze.py index --root /caminho/dados
 python analyze.py check --root /caminho/dados
-python analyze.py batch --root /caminho/dados --mode both --protocols left_right reststim_move --compare-pipelines
+python analyze.py batch --root /caminho/dados --output analysis_outputs --mode both --protocols left_right reststim_move --compare-pipelines
+# Retomar ou atualizar comentários: repita o mesmo comando.
+# Ignorar os checkpoints: acrescente --force.
 python analyze.py report --root /caminho/dados --subjects AB01 --sessions S1
 python -m pytest -q
 ```
@@ -117,7 +165,7 @@ Testes sintéticos cobrem múltiplos sujeitos, repetições, sessão EM/IM/onlin
 A aba de resultados mostra um dashboard por registro com épocas totais/aceitas/rejeitadas,
 exclusões, alertas, disponibilidade e links individuais/de sessão. O snapshot permanece no
 HTML individual: cinza/vermelho, escala física comum, mediana removida apenas visualmente,
-offset de 1,3 × P99,5 em µV. Não há normalização por canal nem alteração das amplitudes.
+offset de 1,1 × P99,5 em µV. Não há normalização por canal nem alteração das amplitudes.
 Tabelas têm linhas compactas, números legíveis e detalhes longos nos CSV/JSON de auditoria.
 Identificação de projeto usa BR/IT quando necessária no cabeçalho.
 
@@ -158,9 +206,15 @@ montagem/regularização antes de validar uma opção exploratória. Posições 
 substituem digitalização individual. CSD mudaria unidades e precisaria de estimativa de potência
 posterior e validação próprias; classificação e análise padrão ficam preservadas.
 
-### Fontes efetivamente consultadas
+### Referências de implementação consultadas
 
-As páginas web MNE/SciPy e o artigo PREP retornaram HTTP 403 no ambiente. Foram lidos:
+- [new-real-time-bci, catálogo em `989f333`](https://github.com/seidikun2/new-real-time-bci/blob/989f333/bci_core/catalog.py) — esquema de registros, JSON adjacente, revisões e exportações de comentários.
+- [WAP-China-Analysis, eletrofisiologia em `c2413ab`](https://github.com/seidikun2/WAP-China-Analysis/blob/c2413ab/wap/electrophysiology.py) — potência, Morlet e auditoria de baseline.
+- [WAP-China-Analysis, representação](https://github.com/seidikun2/WAP-China-Analysis/blob/c2413ab/wap/representation.py) e [alinhamento](https://github.com/seidikun2/WAP-China-Analysis/blob/c2413ab/wap/alignment.py) — referência ajustada no treino e calibração de domínio separada do teste.
+
+### Fontes científicas e técnicas consultadas
+
+As fontes abaixo documentam as escolhas de qualidade e apresentação:
 
 - [Tutorial oficial MNE de canais ruins, fonte](https://github.com/mne-tools/mne-python/blob/main/tutorials/preprocessing/15_handling_bad_channels.py): marcação manual em `info['bads']` e inspeção sem apagar sinais.
 - [Implementação/documentação oficial MNE CSD](https://github.com/mne-tools/mne-python/blob/main/mne/preprocessing/_csd.py): splines esféricas, esfera, posições, regularização, tratamento de canais ruins; referências Perrin e Kayser/Tenke citadas ali.
