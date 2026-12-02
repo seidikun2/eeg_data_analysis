@@ -668,3 +668,25 @@ def test_acquisition_signal_with_named_electrodes(tmp_path):
     named.to_csv(path, index=False)
     with pytest.raises(ValueError, match="desconhecido"):
         load_run(tmp_path, row, quick_config())
+
+
+def test_acquisition_signal_with_numbered_car_labels(tmp_path):
+    from eeg import CHANNEL_MAP
+
+    control = synthetic(tmp_path, n=4)
+    row = selection(control).iloc[0]
+    path = tmp_path / row.signal_path
+    frame = pd.read_csv(path)
+    renamed = frame.rename(columns={name: f"{name.upper()}_CAR" for name in CHANNEL_MAP})
+    renamed = renamed[["lsl_time_s", *reversed(renamed.columns[1:])]]
+    renamed.to_csv(path, index=False)
+
+    run = load_run(tmp_path, row, quick_config())
+    assert run.raw.ch_names == list(CHANNEL_MAP.values())
+    assert run.qc["signal_columns"] == [f"CH{i}_CAR" for i in range(1, 16)]
+    assert np.allclose(run.raw.get_data(), frame[list(CHANNEL_MAP)].to_numpy().T * 1e-6)
+
+    renamed["ch1"] = renamed["CH1_CAR"]
+    renamed.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="consecutivos"):
+        load_run(tmp_path, row, quick_config())

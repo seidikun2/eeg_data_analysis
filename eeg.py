@@ -297,16 +297,20 @@ def signal_channels(signal, mapping, montage):
     """Resolve acquisition labels while retaining the legacy numbered channel map."""
     metadata = {"iso_time", "lsl_time_s", "local_recv_s", "source_lsl_time_s", "clock_correction_s"}
     columns = [name for name in signal if name not in metadata]
-    numbered = [name for name in columns if re.fullmatch(r"ch[1-9]\d*", name, re.I)]
     triggers = [name for name in columns if name.strip().casefold() == "trigger"]
     electrodes = [name for name in columns if name not in triggers]
     if not electrodes or len(triggers) > 1:
         raise ValueError(f"Cabeçalho de sinal inválido: {columns!r}.")
+    numbered = {}
+    for name in electrodes:
+        match = re.fullmatch(r"ch([1-9]\d*)(?:_car)?", name.strip(), re.I)
+        if match:
+            numbered[name] = int(match[1])
     if numbered:
         if len(numbered) != len(electrodes):
             raise ValueError(f"Cabeçalho mistura canais numerados e rótulos: {electrodes!r}.")
-        electrodes = sorted(numbered, key=lambda name: int(name[2:]))
-        if [int(name[2:]) for name in electrodes] != list(range(1, len(electrodes) + 1)):
+        electrodes = sorted(numbered, key=numbered.__getitem__)
+        if sorted(numbered.values()) != list(range(1, len(electrodes) + 1)):
             raise ValueError("Canais numerados devem ser consecutivos a partir de ch1.")
         if len(electrodes) == len(mapping) + 1 and not triggers:
             triggers = [electrodes.pop()]
