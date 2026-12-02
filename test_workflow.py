@@ -639,3 +639,32 @@ def test_line_noise_unavailable_below_source_nyquist(tmp_path):
     frame,fig=quality_checks(run,audit,cfg)
     assert frame.line_noise_percent.isna().all()
     plt.close(fig)
+
+
+def test_acquisition_signal_with_named_electrodes(tmp_path):
+    control = synthetic(tmp_path, n=4)
+    row = selection(control).iloc[0]
+    path = tmp_path / row.signal_path
+    frame = pd.read_csv(path)
+    named = frame[["lsl_time_s", "ch9", "ch4", "ch8"]].rename(
+        columns={"ch9": " c4 ", "ch4": "C3", "ch8": "CZ"}
+    )
+    named.insert(0, "iso_time", "unused")
+    named["local_recv_s"] = 0
+    named["trigger"] = 0
+    named.to_csv(path, index=False)
+    run = load_run(tmp_path, row, quick_config())
+    assert run.raw.ch_names == ["C4", "C3", "Cz"]
+    assert run.qc["signal_columns"] == [" c4 ", "C3", "CZ"]
+    assert run.qc["ignored_zero_trigger"]
+    assert np.allclose(run.raw.get_data()[0], frame.ch9 * 1e-6)
+
+    named.loc[0, "trigger"] = 1
+    named.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="totalmente zerado"):
+        load_run(tmp_path, row, quick_config())
+    named["trigger"] = 0
+    named["desconhecido"] = 0
+    named.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="desconhecido"):
+        load_run(tmp_path, row, quick_config())

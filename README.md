@@ -50,7 +50,7 @@ dados/
 
 Cada sinal requer seu par `_markers_`. Repetições têm timestamps diferentes e permanecem separadas; pastas como `IM_treino_2` também são reconhecidas. O catálogo mantém cada registro e o painel de grupo explicita a agregação por sujeito. O projeto participa da identidade; a seleção automática de calibração nunca atravessa projetos.
 
-Sinal: `lsl_time_s`, `ch1`…`chN`. Marcadores: `lsl_time_s`, `label` (ATTENTION, condição `_MI_STIM`, ATTEMPT, PAUSA/PAUSE/REST). A raiz antiga sem pasta de projeto continua sendo Brasil.
+Sinal: `lsl_time_s` e colunas numeradas `ch1`…`chN` ou rótulos de eletrodos do gravador, como `C3`, `Cz`, `C4`. Com rótulos, a ordem e a identidade vêm do cabeçalho. A escala continua configurável com `scale_to_volts`. Marcadores: `lsl_time_s`, `label` (ATTENTION, condição `_MI_STIM`, ATTEMPT, PAUSA/PAUSE/REST). A raiz antiga sem pasta de projeto continua sendo Brasil.
 
 Brasil mantém o mapa de 15 canais: FC3, FCz, C5, C3, FC4, C1, CP3, Cz, C2, C4, CP1, CPz, CP4, CP2, C6.
 

@@ -293,14 +293,51 @@ class Run:
     qc: dict
 
 
+def signal_channels(signal, mapping, montage):
+    """Resolve acquisition labels while retaining the legacy numbered channel map."""
+    metadata = {"iso_time", "lsl_time_s", "local_recv_s", "source_lsl_time_s", "clock_correction_s"}
+    columns = [name for name in signal if name not in metadata]
+    numbered = [name for name in columns if re.fullmatch(r"ch[1-9]\d*", name, re.I)]
+    triggers = [name for name in columns if name.strip().casefold() == "trigger"]
+    electrodes = [name for name in columns if name not in triggers]
+    if not electrodes or len(triggers) > 1:
+        raise ValueError(f"Cabeçalho de sinal inválido: {columns!r}.")
+    if numbered:
+        if len(numbered) != len(electrodes):
+            raise ValueError(f"Cabeçalho mistura canais numerados e rótulos: {electrodes!r}.")
+        electrodes = sorted(numbered, key=lambda name: int(name[2:]))
+        if [int(name[2:]) for name in electrodes] != list(range(1, len(electrodes) + 1)):
+            raise ValueError("Canais numerados devem ser consecutivos a partir de ch1.")
+        if len(electrodes) == len(mapping) + 1 and not triggers:
+            triggers = [electrodes.pop()]
+        if len(electrodes) > len(mapping):
+            raise ValueError("Canais sem mapa: revise channel_names e o cabeçalho.")
+        names = list(mapping[:len(electrodes)])
+    else:
+        canonical = {name.casefold(): name for name in mne.channels.make_standard_montage(montage).ch_names}
+        unknown = [name for name in electrodes if name.strip().casefold() not in canonical]
+        if unknown:
+            raise ValueError(f"Colunas de sinal sem eletrodo reconhecido: {unknown!r}. Confira o cabeçalho de aquisição.")
+        names = [canonical[name.strip().casefold()] for name in electrodes]
+        if len(set(names)) != len(names):
+            raise ValueError("Rótulos de eletrodos duplicados no sinal.")
+    if triggers and not np.all(signal[triggers[0]].to_numpy(float) == 0):
+        raise ValueError(f"Canais sem mapa: canal extra {triggers[0]!r}: só é ignorado se totalmente zerado (TRIGGER).")
+    return electrodes, names, bool(triggers)
+
+
 def load_run(root, row, cfg):
     signal  = pd.read_csv(Path(root) / row.signal_path)
     markers = pd.read_csv(Path(root) / row.marker_path)
     if not {"lsl_time_s", "label"}.issubset(markers):
         raise ValueError("Markers requer lsl_time_s e label.")
-    cols  = sorted([c for c in signal if re.fullmatch(r"ch\d+", c)], key=lambda x: int(x[2:]))
-    if not cols or "lsl_time_s" not in signal:
-        raise ValueError("Signal requer lsl_time_s e colunas ch1, ch2, ...")
+    if "lsl_time_s" not in signal:
+        raise ValueError(f"Signal requer lsl_time_s; cabeçalho encontrado: {list(signal)!r}.")
+    project = str(row.get("project", project_name(row.signal_path)))
+    mapping = cfg.get("channel_names") or (ITALIA_CHANNELS if project == "Italia" else list(CHANNEL_MAP.values()))
+    available = mne.channels.get_builtin_montages()
+    montage = "colin27_1020" if "colin27_1020" in available else "standard_1020"
+    cols, names, ignored_trigger = signal_channels(signal, mapping, montage)
     times = signal.lsl_time_s.to_numpy(float)
     data  = signal[cols].to_numpy(float).T * cfg["scale_to_volts"]
     if len(times) < 10 or not np.isfinite(data).all() or not np.isfinite(times).all():
@@ -322,15 +359,6 @@ def load_run(root, row, cfg):
         raise ValueError("Nenhum marcador sobrepõe o sinal; conferir relógios LSL.")
     if outside.any():
         warnings.warn("Marcadores nas bordas/fora do sinal: registrados no QC, sem deslocar ou recortar timestamps.", RuntimeWarning)
-    project = str(row.get("project", project_name(row.signal_path)))
-    configured = cfg.get("channel_names")
-    mapping = configured or (ITALIA_CHANNELS if project == "Italia" else list(CHANNEL_MAP.values()))
-    ignored_trigger = False
-    if len(cols) == len(mapping) + 1 and np.all(data[-1] == 0):
-        data, cols, ignored_trigger = data[:-1], cols[:-1], True
-    if len(cols) > len(mapping):
-        raise ValueError("Canais sem mapa: configure channel_names; canal extra só é ignorado se totalmente zerado (TRIGGER).")
-    names = list(mapping[:len(cols)])
     source_sfreq, source_samples = sfreq, len(times)
     source_peak_to_peak = dict(zip(names, np.ptp(data, axis=1) * 1e6))
     from scipy.signal import welch
@@ -354,8 +382,6 @@ def load_run(root, row, cfg):
         times, sfreq = times[::factor], sfreq / factor
 
     raw   = mne.io.RawArray(data, mne.create_info(names, sfreq, "eeg"), verbose=False)
-    available = mne.channels.get_builtin_montages()
-    montage   = "colin27_1020" if "colin27_1020" in available else "standard_1020"
     raw.set_montage(montage, on_missing="raise", verbose=False)
     bads = [v.strip() for v in str(row.get("bad_channels", "")).split(",") if v.strip()]
     if set(bads) - set(names):
@@ -376,7 +402,7 @@ def load_run(root, row, cfg):
     trials["valid"] &= trials.attempt_start.between(times[0], times[-1])
     trials["manual_exclusion"] = False
     qc = dict(source_line_noise_percent=source_line_noise, source_peak_to_peak_uv=source_peak_to_peak, project=project, source_sfreq=source_sfreq, source_samples=source_samples, decimation=factor, ignored_zero_trigger=ignored_trigger, sfreq=sfreq, n_samples=len(times), duration_s=float(times[-1] - times[0]),
-              jitter_p99=jitter, timestamp_drift_s=drift, timing=timing, montage=montage, marker_bounds=marker_bounds, channels=names, bad_channels=bads,
+              jitter_p99=jitter, timestamp_drift_s=drift, timing=timing, montage=montage, signal_columns=cols, marker_bounds=marker_bounds, channels=names, bad_channels=bads,
               peak_to_peak_uv=dict(zip(names, np.ptp(data, axis=1) * 1e6)),
               std_uv=dict(zip(names, np.std(data, axis=1) * 1e6)),
               flat_step_fraction=dict(zip(names, np.mean(np.abs(np.diff(data, axis=1)) < 1e-12, axis=1))),
