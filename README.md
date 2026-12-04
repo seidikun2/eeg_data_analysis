@@ -30,6 +30,13 @@ Exclusões de trials invalidam as épocas e análises dependentes. Parâmetros d
 a avaliação correspondente. Uma alteração na geometria comum de canais pode exigir um novo ajuste
 do IM. O catálogo só fica visível após a gravação final. Checkpoints incompletos são ignorados ao retomar.
 
+O terminal mostra o bloco atual, a etapa em andamento e o tempo decorrido. Durante etapas
+longas, há uma atualização a cada 30 segundos, inclusive quando a execução aguarda o cache.
+Para uma primeira passagem, acrescente `--quick` ao comando. O modo rápido usa um candidato
+por combinação e CV de até 3 folds externos e 2 internos. Ele mantém os registros, protocolos
+e pipelines selecionados. A configuração efetiva é gravada no relatório. Rode sem `--quick`
+para a busca completa.
+
 A opção `--force` ou o controle equivalente em **Produzir relatório** recalcula os checkpoints
 da seleção. `--cache-dir` permite escolher outro diretório. O padrão é `<saída>/.checkpoints/`.
 Use somente um cache local de confiança. Os checkpoints usam serialização Python para objetos

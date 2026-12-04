@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import html
 import importlib.metadata
 import json
 import tempfile
 from pathlib import Path
+from threading import Event, Thread
 import traceback
 import warnings
 import time
@@ -31,6 +33,26 @@ from checkpoints import Checkpoints
 plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 12, "axes.spines.top": False,
                      "axes.spines.right": False, "savefig.bbox": "tight", "pdf.fonttype": 42})
 mne.set_log_level("WARNING")
+
+
+@contextmanager
+def running_stage(label):
+    started = time.monotonic()
+    stop = Event()
+
+    def report_elapsed():
+        while not stop.wait(30):
+            print(f"  {label} · aguardando cálculo ou cache há {time.monotonic() - started:.0f} s", flush=True)
+
+    print(f"  {label}…", flush=True)
+    reporter = Thread(target=report_elapsed, daemon=True)
+    reporter.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        reporter.join()
+        print(f"  {label} · {time.monotonic() - started:.1f} s decorridos", flush=True)
 
 
 def save_figure(fig, directory, name, cfg, report=None, title=None):
@@ -276,7 +298,8 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
     from decoding_report import classify_block
     directory.mkdir(parents=True, exist_ok=True)
     cache = cache or Checkpoints(directory.parent / ".checkpoints")
-    run, epochs_bundle, epochs_key, files = prepared_run(root, row, cfg, cache)
+    with running_stage("Leitura, pré-processamento e épocas"):
+        run, epochs_bundle, epochs_key, files = prepared_run(root, row, cfg, cache)
     before, epochs, audit = epochs_bundle
     accepted_count = len(epochs) if epochs is not None else 0
     stage_keys = {"epochs": epochs_key}
@@ -288,7 +311,8 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
     if is_online and accepted_count:
         try:
             source = calibration_row(row, included)
-            train_run, _, source_key, _ = prepared_run(root, source, cfg, cache)
+            with running_stage("Leitura e épocas do IM vinculado"):
+                train_run, _, source_key, _ = prepared_run(root, source, cfg, cache)
             transfer_key = cache.key("transfer-inputs", [epochs_key, source_key],
                                      ["analyze.py", "eeg.py"], MODEL_DEPS)
             def prepare_transfer(_):
@@ -311,7 +335,8 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
                     transformed.append((target, kept))
                 return names, transformed
 
-            names, transformed = cache.get("transfer-inputs", transfer_key, prepare_transfer)
+            with running_stage("Preparação dos canais comuns ao IM e online"):
+                names, transformed = cache.get("transfer-inputs", transfer_key, prepare_transfer)
             (classification_run, classification_epochs), (train_run, training_epochs) = transformed
             classification_run = replace(classification_run, row=row)
             train_run = replace(train_run, row=source)
@@ -362,7 +387,8 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
     quality_key = cache.key("quality", [epochs_key, cfg["flat_uv"], cfg["dpi"]],
                             ["analyze.py", "analysis_views.py", "reporting.py"], FIGURE_DEPS)
     stage_keys["quality"] = quality_key
-    flagged, quality_items = cache.get("quality", quality_key, quality_stage, directory)
+    with running_stage("Qualidade do sinal e figuras"):
+        flagged, quality_items = cache.get("quality", quality_key, quality_stage, directory)
     report.items.extend(quality_items)
     basic_items = list(report.items)
     metrics, failures = [], []
@@ -426,7 +452,9 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
                         ["analyze.py", "analysis_views.py", "reporting.py"], (*FIGURE_DEPS, *extra_deps))
         stage_keys[stage] = key
         try:
-            value = cache.get(stage, key, work, directory)
+            with running_stage({"erp": "ERP", "spectra": "Espectro e espectrograma",
+                                "erd": "ERD/ERS", "pca": "PCA"}[stage]):
+                value = cache.get(stage, key, work, directory)
         except Exception as exc:
             (directory / f"{stage}_traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
             report.add_html(f"<p>{html.escape(str(exc))}</p>", f"{stage} · indisponível")
@@ -652,7 +680,8 @@ def build_catalog(root, selected, included, output, cfg, mode, detailed, protoco
         if progress:
             eta=(time.monotonic()-started)/position*(len(selected)-position) if position else estimate_seconds(len(selected),cfg,mode,protocols,compare)
             progress(position,len(selected),eta,row.run_id)
-        print(f"Analisando {row.run_id}", flush=True)
+        block_started = time.monotonic()
+        print(f"Analisando {row.run_id} · bloco {position + 1}/{len(selected)}", flush=True)
         try:
             results.append(analyze_run(root, row, cfg, output / row.run_id, mode, detailed, protocols, included, compare, cache))
         except Exception as exc:
@@ -665,7 +694,10 @@ def build_catalog(root, selected, included, output, cfg, mode, detailed, protoco
                                 status=f"{type(exc).__name__}: {exc}"))
         finally:
             plt.close("all")
-    batch_comparison(output, results, excluded.to_dict("records"))
+        print(f"Bloco {position + 1}/{len(selected)} · {results[-1]['status']} · "
+              f"{time.monotonic() - block_started:.1f} s", flush=True)
+    with running_stage("Geração do catálogo e comparações"):
+        batch_comparison(output, results, excluded.to_dict("records"))
     (output / "batch_results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False))
     flat = [{**{k: v for k, v in r.items() if k != "classification"}, **metric}
             for r in results for metric in (r.get("classification") or [dict(protocol="ephys")])]
@@ -680,6 +712,8 @@ def main():
     parser.add_argument("command", choices=["index", "check", "batch", "report"])
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--control", type=Path)
+    parser.add_argument("--quick", action="store_true",
+                        help="Limita a busca a um candidato por combinação, até 3 folds externos e 2 internos.")
     parser.add_argument("--force", action="store_true", help="Recalcula os checkpoints necessários à seleção.")
     parser.add_argument("--cache-dir", type=Path, help="Diretório local confiável para checkpoints.")
     parser.add_argument("--output", type=Path, default=Path("analysis_outputs"))
@@ -697,14 +731,19 @@ def main():
         frame = scan(args.root, control)
         print(f"{len(frame)} registros em {control}; novos registros começam excluídos.")
     else:
+        cfg = settings(args.config)
+        if args.quick:
+            cfg.update(search_budget=1, outer_folds=min(cfg["outer_folds"], 3),
+                       inner_folds=min(cfg["inner_folds"], 2))
+            print("Modo rápido: até 1 candidato por combinação, 3 folds externos e 2 internos.", flush=True)
         # Subdiretório único evita confundir arquivos de execuções com parâmetros diferentes.
         output  = args.output / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
         if args.command == "check":
-            results = check_dataset(args.root, control, output, settings(args.config), args.subjects, args.sessions,
+            results = check_dataset(args.root, control, output, cfg, args.subjects, args.sessions,
                                     args.blocks, args.runs, args.protocols)
             print(f"Diagnóstico: {output.resolve()}")
             raise SystemExit(int(any(r["status"] == "error" for r in results)))
-        results = batch(args.root, control, output, settings(args.config), args.subjects, args.sessions,
+        results = batch(args.root, control, output, cfg, args.subjects, args.sessions,
                         args.blocks, args.runs, args.mode, args.command == "report", args.protocols, args.compare_pipelines,
                         cache_dir=args.cache_dir or args.output / ".checkpoints", force=args.force)
         print(f"Relatórios: {output.resolve()}")

@@ -12,13 +12,18 @@ from eeg import PROTOCOLS
 from reporting import combine_sections, metric_table, timeline_plot
 
 
-def classification_status(run, accepted, protocol, exc, phase=""):
-    rest = "REST_STIM" if (run.trials.trial_class == "REST_STIM").any() else "REST"
+def missing_classes(run, accepted, protocol, rest=None):
+    if rest is None:
+        rest = "REST_STIM" if (run.trials.trial_class == "REST_STIM").any() else "REST"
     available = {phase_target(t.trial_class, segment, protocol, rest)
-                 for t in run.trials.itertuples() if t.trial in accepted
+                 for t in run.trials.itertuples() if t.valid and t.trial in accepted
                  for segment in ("ATTENTION", "ATTEMPT", "PAUSE")}
-    missing = set(PROTOCOLS[protocol]) - available
+    return set(PROTOCOLS[protocol]) - available
+
+
+def classification_status(run, accepted, protocol, exc, phase=""):
     if isinstance(exc, ValueError):
+        missing = missing_classes(run, accepted, protocol)
         if missing:
             return f"Indisponível: {', '.join(sorted(missing))} ausente{phase}"
         if str(exc).startswith(("Nenhum candidato viável", "Não há unidades", "A interseção dos candidatos",
@@ -30,7 +35,7 @@ def classification_status(run, accepted, protocol, exc, phase=""):
 def classify_block(run, epochs, transfer_run, transfer_epochs, training, train_source,
                    transfer_error, cfg, directory, report, protocols, compare, cache, epochs_key,
                    transfer_key, transfer_source_key, stage_keys):
-    from analyze import classifier_figure, save_figure
+    from analyze import classifier_figure, running_stage, save_figure
 
     metrics, failures = [], []
     is_online = run.row.block_type.startswith("online_")
@@ -55,22 +60,35 @@ def classify_block(run, epochs, transfer_run, transfer_epochs, training, train_s
                         metric["status"] = f"Indisponível: {transfer_error}"
                         continue
                     accepted = set(kept.metadata.trial)
+                    train = training[0] if proxy else target
+                    rest = "REST_STIM" if train.trials.trial_class.eq("REST_STIM").any() else "REST"
+                    missing_train = missing_classes(*training, protocol, rest) if proxy else set()
+                    missing_target = missing_classes(target, accepted, protocol, rest)
+                    if missing_train or missing_target:
+                        missing = ", ".join(sorted(missing_train or missing_target))
+                        reason = f"Indisponível: {missing} ausente" + (" no IM" if missing_train else "")
+                        metric["status"] = reason
+                        failures.append({**metric, "error": reason})
+                        continue
                     fit_key = ""
+                    combination = f"{protocol} · {variant.upper()} + {classifier}"
                     try:
                         fitted = None
                         if proxy:
                             fit_key = cache.key("transfer-fit", [transfer_source_key, protocol, model_config],
                                                 ["classify.py"], MODEL_DEPS)
                             stage_keys[f"fit:{prefix}{protocol}"] = fit_key
-                            fitted = cache.get("transfer-fit", fit_key,
-                                               lambda _: fit_transfer(*training, experiment, protocol))
+                            with running_stage(f"Ajuste no IM · {combination}"):
+                                fitted = cache.get("transfer-fit", fit_key,
+                                                   lambda _: fit_transfer(*training, experiment, protocol))
                         key = cache.key("classification", [input_key, fit_key, protocol, model_config,
                                                              validation, run.row.block_type],
                                         ["classify.py"], MODEL_DEPS)
                         stage_keys[f"evaluate:{prefix}{protocol}"] = key
-                        result = cache.get("classification", key,
-                                           lambda _: evaluate(target, experiment, protocol, accepted,
-                                                              training if proxy else None, fitted_transfer=fitted))
+                        with running_stage(f"{label} · {combination}"):
+                            result = cache.get("classification", key,
+                                               lambda _: evaluate(target, experiment, protocol, accepted,
+                                                                  training if proxy else None, fitted_transfer=fitted))
                         summary, predictions, _ = result
                         fixed = [{**record, "cv_source_run": source} for record in summary["fixed_parameter_cv"]]
                         summary = {**summary, "train_source": source, "pipeline": variant, "classifier": classifier,
