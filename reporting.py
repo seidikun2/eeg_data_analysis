@@ -18,20 +18,21 @@ from plotly.subplots import make_subplots
 from eeg import COLORS
 
 
-def report_filename(project, subject, session=None):
-    identity = f"{project}_{subject}" if session is None else f"{project}_{subject}_{session}"
+def report_filename(project, subject, session=None, *, cohort=""):
+    parts = [project, cohort if cohort != "UNASSIGNED" else "", subject, session]
+    identity = "_".join(filter(None, parts))
     safe = re.sub(r"[^a-zA-Z0-9_-]", "_", identity)
     return f"{'subject' if session is None else 'session'}_{safe}.html"
 
 
-def report_navigation(project=None, subject=None, session=None, *, block=False, group=False):
+def report_navigation(project=None, subject=None, session=None, *, block=False, group=False, cohort=""):
     """Use paths relative to the generated page so the whole catalog works offline."""
     prefix = "../" if block else ""
     links = [("Catálogo", prefix + "index.html"), ("Grupo", prefix + "group.html")]
     if subject is not None:
-        links.append((f"Sujeito {subject}", prefix + report_filename(project, subject)))
+        links.append((f"Sujeito {subject}", prefix + report_filename(project, subject, cohort=cohort)))
     if session is not None:
-        links.append((f"Sessão {session}", prefix + report_filename(project, subject, session)))
+        links.append((f"Sessão {session}", prefix + report_filename(project, subject, session, cohort=cohort)))
     if block:
         links.append(("Bloco", None))
     else:
@@ -352,7 +353,7 @@ def _trial_count(frame):
 def batch_comparison(output, results, excluded=()):
     """Build an offline catalog and keep the original granular data in CSV sidecars."""
     output = Path(output)
-    columns = ["project", "subject", "session", "stamp", "order", "cycle", "repetition", "run_id",
+    columns = ["project", "group", "subject", "session", "stamp", "order", "cycle", "repetition", "run_id",
                "block_type", "stage", "feedback_condition", "include", "comment", "reason",
                "acquisition_status", "marker_status", "interrupt_reason", "cycle_proposal", "train_run_id",
                "used_train_run_id", "train_proposal", "link_status", "status", "total_epochs",
@@ -398,21 +399,23 @@ def batch_comparison(output, results, excluded=()):
 
     report = Report("Catálogo de análise EEG", navigation=report_navigation())
     report.add_html(_cards([
-        ("Sujeitos", len(summary[["project", "subject"]].drop_duplicates())),
-        ("Sessões", len(summary[["project", "subject", "session"]].drop_duplicates())),
+        ("Sujeitos", len(summary[["project", "group", "subject"]].drop_duplicates())),
+        ("Sessões", len(summary[["project", "group", "subject", "session"]].drop_duplicates())),
         ("Registros analisados", int(summary.status.eq("ok").sum())),
         ("Épocas aceitas", _trial_count(summary)),
     ]), "Visão geral")
     subjects = []
-    for (project, subject), person in summary.groupby(["project", "subject"], sort=False):
+    for (project, cohort, subject), person in summary.groupby(["project", "group", "subject"], sort=False):
         project_label = PROJECT_LABELS.get(project, project)
-        person_name = report_filename(project, subject)
-        person_report = Report(f"{project_label} · {subject}", navigation=report_navigation(project, subject))
+        cohort_label = cohort if cohort != "UNASSIGNED" else ""
+        title = " · ".join(filter(None, (project_label, cohort_label, subject)))
+        person_name = report_filename(project, subject, cohort=cohort)
+        person_report = Report(title, navigation=report_navigation(project, subject, cohort=cohort))
         session_rows = []
         for session, blocks in person.groupby("session", sort=False):
-            session_name = report_filename(project, subject, session)
-            session_report = Report(f"{project_label} · {subject} · sessão {session}",
-                                    navigation=report_navigation(project, subject, session))
+            session_name = report_filename(project, subject, session, cohort=cohort)
+            session_report = Report(f"{title} · sessão {session}",
+                                    navigation=report_navigation(project, subject, session, cohort=cohort))
             session_report.add_html(record_table(blocks, compact=True, links=links), "Blocos da sessão")
             if blocks.block_type.str.startswith("online_").any():
                 session_report.add_html(
@@ -437,7 +440,8 @@ def batch_comparison(output, results, excluded=()):
         person_report.add_html(record_table(person, compact=True, links=links),
                                "Todos os blocos deste sujeito", collapsible=True)
         person_report.save(output / person_name)
-        subjects.append({"Sujeito": _link(subject, person_name), "Projeto": html.escape(project_label),
+        subjects.append({"Sujeito": _link(subject, person_name), "Grupo": html.escape(cohort_label or "—"),
+                         "Projeto": html.escape(project_label),
                          "Sessões": str(len(session_rows)), "Blocos": str(len(person)),
                          "Épocas aceitas": str(_trial_count(person))})
     report.add_html(_overview_table(subjects), "Sujeitos e sessões")
@@ -651,7 +655,7 @@ def record_table(frame, compact=False, links=None):
                          "Resultado": html.escape(str(status))})
         return _overview_table(rows)
 
-    names = {"project": "Projeto", "subject": "Sujeito", "session": "Sessão", "block_type": "Bloco",
+    names = {"project": "Projeto", "group": "Grupo", "subject": "Sujeito", "session": "Sessão", "block_type": "Bloco",
              "run_id": "Registro", "total_epochs": "Total", "accepted_epochs": "Aceitas",
              "rejected_epochs": "Rejeitadas", "eligible_epochs": "Elegíveis", "excluded_trials": "Não elegíveis",
              "cycle": "Ciclo", "cycle_proposal": "Ciclo proposto", "order": "Ordem", "repetition": "Repetição",

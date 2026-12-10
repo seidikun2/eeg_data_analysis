@@ -85,8 +85,8 @@ def save_table(frame, path):
 
 def scan(root, control):
     from acquisition_metadata import (
-        EDITABLE, acquisition_rows, block_type, leg_stage,
-        link_proposals, recording_metadata,
+        EDITABLE, acquisition_rows, block_type, group_from_path, leg_stage,
+        link_proposals, path_identity, recording_metadata,
     )
 
     root, control = Path(root).resolve(), Path(control)
@@ -102,9 +102,7 @@ def scan(root, control):
         relative = signal.relative_to(root).as_posix()
         parts = signal.relative_to(root).parts
         project = project_name(relative)
-        session_idx = next((i for i, part in enumerate(parts[:-1]) if re.fullmatch(r"S\d+", part, re.I)), None)
-        subject = parts[session_idx - 1] if session_idx and session_idx > 0 else "UNKNOWN"
-        session = parts[session_idx].upper() if session_idx is not None else "UNKNOWN"
+        path_group, subject, session = path_identity(relative)
         block = next((part for part in parts[:-1] if block_type(part) != "UNKNOWN"), "UNKNOWN")
         stamp = signal.stem.rsplit("_signal_", 1)[-1]
         stage = "train" if "train" in [part.lower() for part in parts] or "_train_" in signal.stem.lower() else ""
@@ -127,13 +125,15 @@ def scan(root, control):
             file_kind = block_type(signal.stem.split("_signal_", 1)[0])
             if file_kind in BLOCKS:
                 kind = file_kind
+        group = group_from_path(previous.get("group") or metadata.get("group", ""), relative)
         prefix = "Italia_" if project == "Italia" else ""
-        generated = f"{prefix}{subject}_{session}_{block}_{stage}_{stamp}"
+        group_prefix = f"{path_group}_" if path_group != "UNASSIGNED" else ""
+        generated = f"{prefix}{group_prefix}{subject}_{session}_{block}_{stage}_{stamp}"
         source_id = metadata.get("run_id") or previous.get("run_id")
         rid = previous.get("run_id") or (prefix + str(source_id) if source_id else generated)
         if source_id:
-            aliases[(project, str(source_id))] = rid
-        row = dict(include=False, group="UNASSIGNED", project=project, subject=subject, session=session,
+            aliases[(project, group, str(source_id))] = rid
+        row = dict(include=False, group=group, project=project, subject=subject, session=session,
                    block=block, block_type=kind, stage=stage, stamp=stamp)
         row.update({name: value for name, value in metadata.items()
                     if name not in {"run_id", "block_type", "signal_path", "marker_path", "status", "available"}
@@ -142,6 +142,7 @@ def scan(root, control):
         if previous:
             seen_old.add(previous["run_id"])
             row["block_type"] = block_type(row["block_type"])
+        row["group"] = group
         row["stage"] = leg_stage(signal.stem, block) or row.get("stage", "")
         if row["block_type"] == "UNKNOWN" and kind in BLOCKS:
             row["block_type"] = kind
@@ -157,7 +158,7 @@ def scan(root, control):
         raise ValueError(f"Nenhum *_signal_*.csv encontrado em {root}.")
     for row in rows:
         if row["run_id"] not in seen_old and row["train_run_id"]:
-            row["train_run_id"] = aliases.get((row["project"], str(row["train_run_id"])), row["train_run_id"])
+            row["train_run_id"] = aliases.get((row["project"], row["group"], str(row["train_run_id"])), row["train_run_id"])
     rows.extend({**r, "available": False} for r in old.to_dict("records") if r["run_id"] not in seen_old)
     current = pd.DataFrame(rows).fillna("")
     if current.run_id.duplicated().any() or current.run_id.str.contains(r"[/\\]").any():
@@ -170,13 +171,15 @@ def scan(root, control):
 
 
 def read_control(control):
-    from acquisition_metadata import block_type, leg_stage, link_proposals
+    from acquisition_metadata import block_type, group_from_path, leg_stage, link_proposals
 
     frame = pd.read_csv(control, keep_default_na=False, dtype=str)
     if frame.run_id.duplicated().any() or frame.run_id.str.contains(r"[/\\]").any() or frame.run_id.isin(["", ".", ".."]).any():
         raise ValueError("run_id deve ser único e não conter separadores de caminho.")
     if "project" not in frame:
         frame["project"] = frame.signal_path.map(project_name)
+    groups = frame.get("group", pd.Series("", index=frame.index))
+    frame["group"] = [group_from_path(group, path) for group, path in zip(groups, frame.signal_path)]
     frame["block_type"] = frame.block_type.map(block_type)
     inferred = frame.signal_path.map(lambda path: Path(path).stem.split("_signal_", 1)[0]).map(block_type)
     frame["block_type"] = frame.block_type.where(~frame.block_type.eq("UNKNOWN"), inferred)

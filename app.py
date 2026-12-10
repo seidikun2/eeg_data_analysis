@@ -9,8 +9,9 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from acquisition_metadata import EDITABLE, block_type, link_proposals
-from eeg import BLOCKS, PROTOCOLS, save_table, scan, selection, settings, truth, project_name
+from acquisition_metadata import EDITABLE, link_proposals
+from eeg import BLOCKS, PROTOCOLS, read_control, save_table, scan, selection, settings, truth
+from reporting import report_filename
 
 st.set_page_config(page_title="EEG · relatórios", layout="wide")
 st.title("EEG · análise e relatórios")
@@ -34,15 +35,11 @@ if not control or not control.exists():
     with tab_control:
         st.info("Informe uma pasta de dados existente e clique em Atualizar índice para criar a tabela.")
 else:
-    frame = pd.read_csv(control, keep_default_na=False, dtype=str)
-    frame["include"]                       = truth(frame.include)
-    frame["block_type"] = frame.block_type.map(block_type)
+    frame = read_control(control)
+    frame["include"] = truth(frame.include)
     for column in EDITABLE:
         if column not in frame:
             frame[column] = ""
-    if "project" not in frame:
-        frame["project"] = frame.signal_path.map(project_name)
-    frame = link_proposals(frame)
     full_frame = frame.copy()
     projects=st.sidebar.multiselect("Projetos · vazio = todos",sorted(frame.project.unique()))
     if projects:
@@ -182,7 +179,10 @@ with tab_results:
                 st.dataframe(pd.DataFrame(result.get('analyses',[])),hide_index=True)
                 if (folder/'report.html').exists():
                     st.download_button('Baixar relatório individual completo',(folder/'report.html').read_bytes(),f"{result['run_id']}_report.html",'text/html',key=f"report_{result['run_id']}")
-                session_file=output/f"session_{result.get('project','Brasil')}_{result['subject']}_{result['session']}.html"
+                identity = result.get("project", "Brasil"), result["subject"], result["session"]
+                session_file = output / report_filename(*identity, cohort=result.get("group", ""))
+                if not session_file.exists():
+                    session_file = output / report_filename(*identity)
                 if session_file.exists():
                     st.download_button("Baixar relatório da sessão",session_file.read_bytes(),session_file.name,"text/html",key=f"session_{result['run_id']}")
                 st.download_button("Baixar check individual", (folder / "check.html").read_bytes() if (folder / "check.html").exists() else (folder / "report.html").read_bytes(),

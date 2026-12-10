@@ -55,6 +55,12 @@ dados/
   Projeto Italia/AB01/S1/EM_treino/..._signal_20260101_110000.csv
 ```
 
+Para dados organizados por grupo, passe a pasta acima de `CTRL` ou `TEST` em `--root`.
+O índice reconhece caminhos como `BCI_Dados/CTRL/AB01/S1/IM_treino/` e
+`BCI_Dados/TEST/AB01/S1/IM_treino/`. O preenchimento a partir do caminho vale para grupos
+em branco ou `UNASSIGNED`. Metadados com grupo preenchido são preservados. Os catálogos
+mantêm separados os sujeitos quando o código se repete em grupos diferentes.
+
 Cada sinal requer seu par `_markers_`. Repetições têm timestamps diferentes e permanecem separadas; pastas como `IM_treino_2` também são reconhecidas. O catálogo mantém cada registro e o painel de grupo explicita a agregação por sujeito. O projeto participa da identidade; a seleção automática de calibração nunca atravessa projetos.
 
 Sinal: `lsl_time_s` e colunas numeradas `ch1`…`chN` (incluindo `CH1_CAR`…`CHN_CAR`) ou rótulos de eletrodos do gravador, como `C3`, `Cz`, `C4`. Com rótulos, a ordem e a identidade vêm do cabeçalho. A escala continua configurável com `scale_to_volts`. Marcadores: `lsl_time_s`, `label` (ATTENTION, condição `_MI_STIM`, ATTEMPT, PAUSA/PAUSE/REST). A raiz antiga sem pasta de projeto continua sendo Brasil.

@@ -7,6 +7,27 @@ from pathlib import Path
 import pandas as pd
 
 
+COLLECTION_GROUPS = {"CTRL", "TEST", "LM", "LION"}
+SESSION_KEYS = ["project", "group", "subject", "session"]
+
+
+def path_identity(path):
+    parts = Path(str(path).replace(chr(92), "/")).parts
+    sessions = [i for i, part in enumerate(parts[:-1]) if i > 0 and re.fullmatch(r"S\d+", part, re.I)]
+    for i in sessions:
+        if i >= 2 and parts[i - 2].upper() in COLLECTION_GROUPS:
+            return parts[i - 2].upper(), parts[i - 1], parts[i].upper()
+    if sessions:
+        i = sessions[0]
+        return "UNASSIGNED", parts[i - 1], parts[i].upper()
+    return "UNASSIGNED", "UNKNOWN", "UNKNOWN"
+
+
+def group_from_path(group, path):
+    value = str(group).strip()
+    return value if value and value.upper() != "UNASSIGNED" else path_identity(path)[0]
+
+
 EDITABLE = (
     "include", "group", "block_type", "bad_channels", "exclude_trials", "reason",
     "train_run_id", "cycle", "repetition", "comment", "feedback_condition",
@@ -107,10 +128,11 @@ def leg_stage(*titles):
 def chronological(frame):
     ordered = frame.copy()
     order = pd.to_numeric(ordered.get("order", pd.Series("", index=ordered.index)), errors="coerce")
-    groups = [ordered[name] for name in ("project", "subject", "session")]
+    keys = [name for name in SESSION_KEYS if name in ordered]
+    groups = [ordered[name] for name in keys]
     complete_order = order.notna().groupby(groups).transform("all")
     ordered["_explicit_order"] = order.where(complete_order, 0)
-    return ordered.sort_values(["project", "subject", "session", "_explicit_order", "stamp"],
+    return ordered.sort_values([*keys, "_explicit_order", "stamp"],
                                kind="stable").drop(columns="_explicit_order").reset_index(drop=True)
 
 
@@ -119,7 +141,8 @@ def link_proposals(frame):
     frame["cycle_proposal"] = ""
     frame["train_proposal"] = ""
     frame["link_status"] = ""
-    for _, session in frame.groupby(["project", "subject", "session"], sort=False):
+    keys = [name for name in SESSION_KEYS if name in frame]
+    for _, session in frame.groupby(keys, sort=False):
         cycle, feedback_seen = 1, set()
         for index, row in session.iterrows():
             if row.block_type == "IM_treino" and feedback_seen:
@@ -151,9 +174,9 @@ def training_link(row, frame):
     if "cycle" in same and cycle:
         candidate_cycle = same.cycle.astype(str).str.strip()
         same = same[candidate_cycle.eq(cycle) | (candidate_cycle.eq("") & bool(explicit))]
-    group = row.get("group", "")
-    if group not in ("", "UNASSIGNED") and "group" in same:
-        same = same[same.group.isin((group, "", "UNASSIGNED"))]
+    group = row.get("group") or "UNASSIGNED"
+    if "group" in same:
+        same = same[same.group.replace("", "UNASSIGNED").eq(group)]
     stage = row.get("stage", "")
     if stage in ("single_target", "two_legs") and "stage" in same:
         if explicit or cycle:

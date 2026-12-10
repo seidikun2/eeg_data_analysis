@@ -26,7 +26,7 @@ import pandas as pd
 from reporting import Report, timeline_plot, batch_comparison, report_navigation
 from analysis_views import stacked_snapshot, epoch_panels, erp_baseline, tangent_pca, robust_limit, spectral_figures
 from eeg import COLORS, PROTOCOLS, load_run, make_epochs, read_control, scan, selection, settings, truth
-from acquisition_metadata import PRESENTATION, training_link
+from acquisition_metadata import PRESENTATION, SESSION_KEYS, training_link
 from analysis_cache import EPHYS, FIGURE_DEPS, MODEL_DEPS, config_part, prepared_run
 from checkpoints import Checkpoints
 from resting import baseline_figure, eye_spectra, eye_spectra_figure, relative_to_open, usable_channels
@@ -382,8 +382,10 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
                    "IM_treino": "Imagética motora", "online_com_feedback": "Online com feedback",
                    "online_sem_feedback": "Online sem feedback"}.get(row.block_type, row.block_type)
     modality = {"single_target": "Uma perna", "two_legs": "Duas pernas"}.get(row.get("stage"), "")
-    title = " · ".join(filter(None, (project_short, row.subject, row.session, block_title, modality)))
-    navigation = report_navigation(project, row.subject, row.session, block=True)
+    cohort = row.get("group", "")
+    group_label = cohort if cohort != "UNASSIGNED" else ""
+    title = " · ".join(filter(None, (project_short, group_label, row.subject, row.session, block_title, modality)))
+    navigation = report_navigation(project, row.subject, row.session, block=True, cohort=cohort)
     metadata["marker_status"] = run.qc["marker_status"]
     report = Report(title, navigation=navigation)
     provenance = dict(config=cfg, qc=run.qc, control=row.to_dict(), files_sha256=files,
@@ -532,7 +534,7 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
             candidates = included[
                 included.block_type.eq("repouso_olhos") & included.project.eq(project)
                 & included.subject.eq(row.subject) & included.session.eq(row.session)
-                & included.stamp.astype(str).lt(str(row.stamp))
+                & included.group.eq(cohort) & included.stamp.astype(str).lt(str(row.stamp))
             ].sort_values("stamp", ascending=False)
             if not candidates.empty:
                 def open_reference(directory):
@@ -767,9 +769,8 @@ def batch(root, control, output, cfg, subjects=None, sessions=None, blocks=None,
         output = Path(temp) / "catalog"
         output.mkdir()
         table = read_control(control)
-        identities = ["project", "subject", "session"]
         excluded = table.loc[~truth(table.include)].merge(
-            selected[identities].drop_duplicates(), on=identities, how="inner")
+            selected[SESSION_KEYS].drop_duplicates(), on=SESSION_KEYS, how="inner")
         results = build_catalog(root, selected, included, output, cfg, mode, detailed, protocols,
                                 compare, progress, cache, excluded)
         output.rename(destination)

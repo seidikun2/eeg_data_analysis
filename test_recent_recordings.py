@@ -83,3 +83,44 @@ def test_modality_in_filenames_links_only_compatible_training(tmp_path):
     assert frame.stage.tolist() == ["single_target", "two_legs", "two_legs"]
     online = frame.iloc[-1]
     assert calibration_row(online, frame).run_id == frame.iloc[1].run_id
+
+
+def test_group_root_separates_same_subject_and_preserves_curated_groups(tmp_path):
+    from acquisition_metadata import training_link
+    from eeg import read_control
+    from reporting import batch_comparison, report_filename
+
+    for group in ("CTRL", "TEST"):
+        session = tmp_path / group / "S123" / "S1"
+        for kind, stamp in (("IM_treino", "120000"), ("online_com_feedback", "130000")):
+            block = session / kind
+            block.mkdir(parents=True)
+            for artifact in ("signal", "markers"):
+                (block / f"eeg_{artifact}_20260101_{stamp}.csv").touch()
+    control = tmp_path / "dataset_index.csv"
+    frame = scan(tmp_path, control)
+    assert frame.group.tolist() == ["CTRL", "CTRL", "TEST", "TEST"]
+    assert frame.subject.eq("S123").all() and frame.session.eq("S1").all()
+    assert frame.run_id.nunique() == 4
+    frame["include"] = True
+    frame["cycle"] = "1"
+    frame.loc[frame.group.eq("TEST"), "group"] = "UNASSIGNED"
+    frame.to_csv(control, index=False)
+    read = read_control(control)
+    assert read.group.tolist() == ["CTRL", "CTRL", "TEST", "TEST"]
+    online = read[(read.group == "TEST") & read.block_type.str.startswith("online_")].iloc[0].copy()
+    ctrl_im = read[(read.group == "CTRL") & read.block_type.eq("IM_treino")].iloc[0]
+    source, _ = training_link(online, read)
+    assert source.group == "TEST"
+    online["train_run_id"] = ctrl_im.run_id
+    assert training_link(online, read)[0] is None
+
+    out = tmp_path / "cat"
+    out.mkdir()
+    batch_comparison(out, read.assign(status="ok").to_dict("records"))
+    assert (out / report_filename("Brasil", "S123", "S1", cohort="CTRL")).is_file()
+    assert (out / report_filename("Brasil", "S123", "S1", cohort="TEST")).is_file()
+
+    frame.loc[frame.group.eq("CTRL"), "group"] = "Grupo revisado"
+    frame.to_csv(control, index=False)
+    assert set(scan(tmp_path, control).group) == {"Grupo revisado", "TEST"}
