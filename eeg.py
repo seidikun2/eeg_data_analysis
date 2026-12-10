@@ -85,18 +85,23 @@ def save_table(frame, path):
 
 def scan(root, control):
     from acquisition_metadata import (
-        EDITABLE, acquisition_rows, block_type, group_from_path, leg_stage,
+        EDITABLE, acquisition_rows, assign_run_ids, block_type, group_from_path, leg_stage,
         link_proposals, path_identity, recording_metadata,
     )
 
     root, control = Path(root).resolve(), Path(control)
     acquired = acquisition_rows(root, control)
     old = pd.read_csv(control, keep_default_na=False, dtype=str) if control.exists() else pd.DataFrame()
-    if not old.empty and (old.run_id.duplicated().any() or old.signal_path.duplicated().any()):
-        raise ValueError("Identidade duplicada na tabela de controle.")
-    by_path = {r["signal_path"].replace(chr(92), "/"): r for r in old.to_dict("records")}
+    by_path = {}
+    for previous in old.to_dict("records"):
+        path = Path(previous["signal_path"].replace(chr(92), "/"))
+        if path.is_absolute() and path.is_relative_to(root):
+            path = path.relative_to(root)
+        key = path.as_posix()
+        if key in by_path:
+            raise ValueError(f"Arquivo repetido na tabela de controle: {key}")
+        by_path[key] = {**previous, "signal_path": key}
     rows = []
-    aliases = {}
     seen_old = set()
     for signal in sorted(root.rglob("*_signal_*.csv")):
         relative = signal.relative_to(root).as_posix()
@@ -106,7 +111,7 @@ def scan(root, control):
         block = next((part for part in parts[:-1] if block_type(part) != "UNKNOWN"), "UNKNOWN")
         stamp = signal.stem.rsplit("_signal_", 1)[-1]
         stage = "train" if "train" in [part.lower() for part in parts] or "_train_" in signal.stem.lower() else ""
-        previous = by_path.get(relative) or by_path.get(signal.as_posix()) or {}
+        previous = by_path.get(relative, {})
         metadata = recording_metadata(signal, acquired.get(signal.resolve(), {}))
         marker = signal.with_name(signal.name.replace("_signal_", "_markers_"))
         marker_path = metadata.get("marker_path") or previous.get("marker_path")
@@ -129,10 +134,9 @@ def scan(root, control):
         prefix = "Italia_" if project == "Italia" else ""
         group_prefix = f"{path_group}_" if path_group != "UNASSIGNED" else ""
         generated = f"{prefix}{group_prefix}{subject}_{session}_{block}_{stage}_{stamp}"
-        source_id = metadata.get("run_id") or previous.get("run_id")
-        rid = previous.get("run_id") or (prefix + str(source_id) if source_id else generated)
-        if source_id:
-            aliases[(project, group, str(source_id))] = rid
+        source_id = str(metadata.get("run_id") or
+                        previous.get("source_run_id", previous.get("run_id", "")))
+        rid = previous.get("run_id") or (prefix + source_id if source_id else generated)
         row = dict(include=False, group=group, project=project, subject=subject, session=session,
                    block=block, block_type=kind, stage=stage, stamp=stamp)
         row.update({name: value for name, value in metadata.items()
@@ -140,13 +144,14 @@ def scan(root, control):
                     and value is not None and not isinstance(value, (list, dict))})
         row.update({k: v for k, v in previous.items() if k not in {"available", "train_proposal", "cycle_proposal", "link_status"}})
         if previous:
-            seen_old.add(previous["run_id"])
+            seen_old.add(relative)
             row["block_type"] = block_type(row["block_type"])
         row["group"] = group
         row["stage"] = leg_stage(signal.stem, block) or row.get("stage", "")
         if row["block_type"] == "UNKNOWN" and kind in BLOCKS:
             row["block_type"] = kind
-        row.update(run_id=rid, signal_path=relative, marker_path=marker.relative_to(root).as_posix(),
+        row.update(run_id=rid, source_run_id=source_id, signal_path=relative,
+                   marker_path=marker.relative_to(root).as_posix(),
                    available=marker.is_file(), acquisition_status=metadata.get("status")
                    or previous.get("acquisition_status") or previous.get("status", ""))
         if row["block_type"] in {"online_com_feedback", "online_sem_feedback"} and not row.get("feedback_condition"):
@@ -156,13 +161,9 @@ def scan(root, control):
         rows.append(row)
     if not rows:
         raise ValueError(f"Nenhum *_signal_*.csv encontrado em {root}.")
-    for row in rows:
-        if row["run_id"] not in seen_old and row["train_run_id"]:
-            row["train_run_id"] = aliases.get((row["project"], row["group"], str(row["train_run_id"])), row["train_run_id"])
-    rows.extend({**r, "available": False} for r in old.to_dict("records") if r["run_id"] not in seen_old)
+    rows.extend({**r, "available": False} for key, r in by_path.items() if key not in seen_old)
+    assign_run_ids(rows, by_path)
     current = pd.DataFrame(rows).fillna("")
-    if current.run_id.duplicated().any() or current.run_id.str.contains(r"[/\\]").any():
-        raise ValueError("run_id duplicado ou inválido: revise os nomes e timestamps.")
     current["include"] = truth(current.include)
     current = link_proposals(current)
     control.parent.mkdir(parents=True, exist_ok=True)
@@ -171,11 +172,11 @@ def scan(root, control):
 
 
 def read_control(control):
-    from acquisition_metadata import block_type, group_from_path, leg_stage, link_proposals
+    from acquisition_metadata import block_type, group_from_path, leg_stage, link_proposals, valid_run_id
 
     frame = pd.read_csv(control, keep_default_na=False, dtype=str)
-    if frame.run_id.duplicated().any() or frame.run_id.str.contains(r"[/\\]").any() or frame.run_id.isin(["", ".", ".."]).any():
-        raise ValueError("run_id deve ser único e não conter separadores de caminho.")
+    if frame.run_id.duplicated().any() or not frame.run_id.map(valid_run_id).all():
+        raise ValueError("run_id inválido ou duplicado. Atualize o índice com analyze.py index.")
     if "project" not in frame:
         frame["project"] = frame.signal_path.map(project_name)
     groups = frame.get("group", pd.Series("", index=frame.index))

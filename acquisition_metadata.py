@@ -1,5 +1,7 @@
 """Import local new-real-time-bci catalog rows and per-recording JSON."""
 
+from collections import Counter, defaultdict
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -37,6 +39,7 @@ PRESENTATION = (
     "stamp", "order", "cycle", "repetition", "comment", "feedback_condition",
     "include", "reason", "train_run_id", "train_proposal", "link_status", "cycle_proposal",
     "started_at", "ended_at", "acquisition_status", "interrupt_reason", "group", "stage",
+    "source_run_id", "unresolved_train_run_id",
 )
 ACQUISITION_FIELDS = (
     *EDITABLE, "cap", "age", "sex", "laterality", "collection_date", "experimenter",
@@ -45,6 +48,66 @@ ACQUISITION_FIELDS = (
     "cv_std", "cv_balanced_accuracy", "cv_trial_accuracy", "cv_splits",
     "evaluation_error", "subject", "session", "stage",
 )
+
+
+def valid_run_id(value):
+    return value not in {"", ".", ".."} and not any(char in value for char in ("/", "\\", "\x00"))
+
+
+def assign_run_ids(rows, previous):
+    """Keep established IDs where unique and use stable path suffixes for collisions."""
+    old_counts = Counter(row["run_id"] for row in previous.values())
+    requested = Counter(row["run_id"] for row in rows)
+    established = {path: row["run_id"] for path, row in previous.items()
+                   if old_counts[row["run_id"]] == 1 and valid_run_id(row["run_id"])}
+    reserved = set(established.values())
+    pending = []
+    for row in rows:
+        path = row["signal_path"]
+        run_id = row["run_id"]
+        if path in established:
+            row["run_id"] = established[path]
+        elif requested[run_id] == 1 and valid_run_id(run_id) and run_id not in reserved:
+            reserved.add(run_id)
+        else:
+            pending.append(row)
+    for row in pending:
+        path = row["signal_path"]
+        label = re.sub(r"[^\w.-]+", "_", row["run_id"]).strip("._-")[:140] or "registro"
+        digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
+        base = f"{label}_{digest}"
+        run_id, sequence = base, 2
+        while run_id in reserved:
+            run_id = f"{base}_{sequence}"
+            sequence += 1
+        row["run_id"] = run_id
+        reserved.add(run_id)
+
+    def scope(row):
+        return tuple(row.get(field, "") for field in SESSION_KEYS)
+
+    aliases = defaultdict(set)
+    for row in rows:
+        if row.get("block_type") != "IM_treino":
+            continue
+        old_id = previous.get(row["signal_path"], {}).get("run_id")
+        for alias in (old_id, row.get("source_run_id"), row["run_id"]):
+            if alias:
+                aliases[(*scope(row), alias)].add(row["run_id"])
+    for row in rows:
+        ref = row.get("train_run_id", "")
+        if not ref:
+            continue
+        # A saved link referenced a concrete older ID. Interpret it in the
+        # old index first, before considering aliases from newly found files.
+        if row["signal_path"] in previous and old_counts[ref] == 1 and ref in reserved:
+            continue
+        matches = aliases.get((*scope(row), ref), set())
+        if len(matches) == 1:
+            row["train_run_id"] = next(iter(matches))
+        elif len(matches) > 1:
+            row["unresolved_train_run_id"] = ref
+            row["train_run_id"] = ""
 
 
 def acquisition_rows(root, control):
@@ -161,6 +224,8 @@ def link_proposals(frame):
 
 def training_link(row, frame):
     explicit = str(row.get("train_run_id", "")).strip()
+    if not explicit and row.get("unresolved_train_run_id"):
+        return None, "Vínculo de treino ambíguo: selecione train_run_id no índice"
     if frame is None or frame.empty:
         return None, "Sem IM incluído e anterior"
     same = frame[

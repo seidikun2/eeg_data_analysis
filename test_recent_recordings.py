@@ -124,3 +124,54 @@ def test_group_root_separates_same_subject_and_preserves_curated_groups(tmp_path
     frame.loc[frame.group.eq("CTRL"), "group"] = "Grupo revisado"
     frame.to_csv(control, index=False)
     assert set(scan(tmp_path, control).group) == {"Grupo revisado", "TEST"}
+
+
+def test_index_resolves_colliding_ids_by_path_and_scopes_imported_training_links(tmp_path):
+    import json
+    from acquisition_metadata import training_link
+    from eeg import read_control
+
+    def recording(group, folder, kind, stamp, rid, train=""):
+        path = tmp_path / group / "AR109" / "S1" / folder
+        path.mkdir(parents=True, exist_ok=True)
+        signal = path / f"test_signal_20260101_{stamp}.csv"
+        signal.touch()
+        path.joinpath(f"test_markers_20260101_{stamp}.csv").touch()
+        signal.with_suffix(".json").write_text(json.dumps({"catalog": {
+            "run_id": rid, "block_type": kind, "stage": "two_legs", "include": True,
+            "train_run_id": train,
+        }}))
+        return signal.relative_to(tmp_path).as_posix()
+
+    ctrl = recording("CTRL", "IM_treino_1", "IM_treino", "120000", "IM-acquisition")
+    old_online = recording("CTRL", "online_sem_feedback", "online_sem_feedback", "123000",
+                           "online-anterior", train="IM-acquisition")
+    control = tmp_path / "dataset_index.csv"
+    first = scan(tmp_path, control)
+    first.loc[first.signal_path.eq(ctrl), "comment"] = "curadoria preservada"
+    first.to_csv(control, index=False)
+
+    test = recording("TEST", "IM_treino_1", "IM_treino", "120000", "IM-acquisition")
+    recording("CTRL", "IM_treino_2", "IM_treino", "121000", "IM-acquisition")
+    ctrl_online = recording("CTRL", "online_com_feedback", "online_com_feedback", "130000",
+                            "online/acquisition", train="IM-acquisition")
+    test_online = recording("TEST", "online_com_feedback", "online_com_feedback", "130000",
+                            "online/acquisition", train="IM-acquisition")
+
+    indexed = scan(tmp_path, control).set_index("signal_path")
+    assert len(indexed) == 6 and indexed.run_id.is_unique
+    assert indexed.loc[ctrl, "run_id"] == "IM-acquisition"
+    assert indexed.loc[ctrl, "comment"] == "curadoria preservada"
+    assert indexed.loc[test, "run_id"] != "IM-acquisition"
+    assert indexed.loc[test, "source_run_id"] == "IM-acquisition"
+    assert indexed.loc[test_online, "train_run_id"] == indexed.loc[test, "run_id"]
+    assert indexed.loc[old_online, "train_run_id"] == indexed.loc[ctrl, "run_id"]
+    assert indexed.loc[ctrl_online, "unresolved_train_run_id"] == "IM-acquisition"
+    assert indexed.loc[ctrl_online, "train_run_id"] == ""
+    source, status = training_link(indexed.loc[ctrl_online], indexed)
+    assert source is None and "ambíguo" in status
+
+    refreshed = scan(tmp_path, control).set_index("signal_path")
+    assert refreshed.run_id.to_dict() == indexed.run_id.to_dict()
+    assert refreshed.train_run_id.to_dict() == indexed.train_run_id.to_dict()
+    assert len(read_control(control)) == 6
