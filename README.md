@@ -27,8 +27,8 @@ uma análise interrompida ou atualizar a apresentação após editar comentário
 As chaves registradas em `parameters_qc.json` incluem hashes dos arquivos de entrada, dependências
 entre etapas, parâmetros efetivos, código e versões das bibliotecas. Comentários ficam na apresentação.
 Exclusões de trials invalidam as épocas e análises dependentes. Parâmetros de modelo invalidam
-a avaliação correspondente. Uma alteração na geometria comum de canais pode exigir um novo ajuste
-do IM. O catálogo só fica visível após a gravação final. Checkpoints incompletos são ignorados ao retomar.
+a avaliação correspondente. Os canais utilizáveis do IM definem o modelo e permanecem fixos
+para todos os online da mesma calibração. O catálogo só fica visível após a gravação final. Checkpoints incompletos são ignorados ao retomar.
 
 O terminal mostra o bloco atual, a etapa em andamento e o tempo decorrido. Durante etapas
 longas, há uma atualização a cada 30 segundos, inclusive quando a execução aguarda o cache.
@@ -82,31 +82,66 @@ Uma atualização mantém as decisões da tabela local e marca arquivos ausentes
 Registros sem decisão de inclusão começam excluídos. IDs de trials começam em zero.
 
 A sessão é organizada por projeto → sujeito → sessão → ciclo → bloco → repetição/registro.
-O primeiro ciclo pode conter EM → IM → online. Ciclos seguintes podem começar em IM.
+Uma sessão recente pode começar com olhos abertos/fechados, seguida de EM, IM,
+online com feedback e online sem feedback. Etapas seguintes podem começar em IM.
+Pastas ou títulos com `uma_perna`, `single_target`, `duas_pernas` ou `two_legs` identificam a
+modalidade. As páginas exibem os blocos realmente encontrados, inclusive sessões de teste.
 A ordem vem da aquisição quando disponível para a sessão inteira e dos timestamps nos demais casos.
-Um IM repetido é um registro distinto. Um par de condições de feedback seguido por novo IM
-sugere um novo ciclo, sempre marcado para revisão. O rótulo histórico `_PCA` segue o formato da
+Um IM repetido é um registro distinto. Um novo IM depois de um online sugere um novo ciclo,
+marcado para revisão mesmo se uma das condições de feedback estiver ausente. O rótulo histórico `_PCA` segue o formato da
 aquisição e representa `com_feedback`. Para um bloco online sem condição explícita, revise
 `online_definir` diretamente na tabela.
 
 Revise `cycle` e `train_run_id` no controle. Um ciclo confirmado e um único IM elegível permitem
-uma associação identificada como proposta. Com ciclo desconhecido, confirme `train_run_id`.
-Se houver múltiplos IM compatíveis, escolha explicitamente o registro. Vínculos exigem IM
+uma associação identificada como proposta. Com ciclo desconhecido, um IM anterior único
+com a mesma modalidade explícita pode ser associado. Em casos ambíguos, confirme
+`train_run_id`. Vínculos exigem IM
 incluído, disponível e anterior, no mesmo projeto, sujeito e sessão, sem conflito com ciclo
 ou etapa de aquisição conhecidos. `train_proposal` e `link_status` explicam a decisão.
 
 ## Relatórios
 
-- `index.html`: geral com épocas **totais, elegíveis, aceitas, rejeitadas e excluídas**, qualidade, BACC, CV de parametrizações fixas, com figuras por janela, offset, bandas e modelo. Cada sujeito e cada repetição têm painéis próprios. Protocolos como `left_right` e `reststim_move` aparecem lado a lado quando selecionados.
-- `session_<projeto>_<sujeito>_<sessão>.html`: sessão completa; qualidade e performance lado a lado na tabela, com registros excluídos, comentários, repetições, disponibilidade eletrofisiológica e links para os relatórios completos.
-- `subject_<projeto>_<sujeito>.html` reúne as sessões do sujeito.
-- `group.html` mostra um ponto por sujeito e combinação, usando a mediana das repetições e sessões compatíveis. O losango é a mediana dos sujeitos. A separação inclui projeto, grupo, montagem, bloco, etapa de aquisição, protocolo e avaliação; os valores por registro ficam em `comparison_runs.csv`.
-- `<run_id>/check.html`: check individual com informações básicas, processamento, qualidade e snapshot. `<run_id>/report.html` preserva a inspeção completa por registro.
-- `comparison.html`: entrada de compatibilidade que redireciona ao geral.
+Abra **`index.html` da pasta que o terminal indica em `Relatórios:`**. O catálogo apresenta
+contagens e atalhos para o grupo e os sujeitos. Ao baixar o relatório no Streamlit, extraia o
+ZIP inteiro para preservar a navegação offline.
+
+- **Sujeito → Sessão → Bloco** leva às repetições, ao estado dos marcadores e às figuras individuais.
+- **Grupo** agrupa painéis por projeto, grupo, montagem e protocolo, incluindo modalidade,
+  condição de feedback, tipo de avaliação e fonte de repouso quando aplicável. Cada ponto é a
+  mediana das repetições compatíveis de um sujeito. As caixas mostram IQR e os pontos preservam
+  os valores reais.
+- Os detalhes e as tabelas extensas ficam em seções recolhíveis ou CSVs. A maioria das figuras
+  ocupa painéis lado a lado. As faixas e barras das médias identificam a medida de dispersão
+  e a unidade observacional. O DP e o IQR aqui são descritivos.
+- `<run_id>/check.html` abre diretamente a checagem de qualidade. `comparison.html` redireciona
+  ao catálogo.
 
 O snapshot mostra até **20 s do meio do bloco**, com canais em offset e escala comum em µV: antes cinza, depois vermelho. Apenas a mediana visual é removida. O desenho usa P99,5 para não ser dominado por extremos; valores fora do enquadramento não são alterados nos dados ou no QC. ERP e ERD têm classes separadas e escala comum entre canais. ERD/ERS mostra a linha zero em cada offset, sem mapa de trials de um único canal. A figura conjunta de épocas antes/depois não aparece na apresentação; `epoch_audit.csv` mantém a auditoria de rejeição; com inspeção detalhada, `epoch_audit.png` guarda a figura fora do HTML. O batch não apresenta tendências ERD/ERS; `erd_subjects.csv` mantém os valores por trial.
 
 As tabelas mantêm os valores numéricos de BACC; a cor é apenas um auxílio. Figuras estáticas podem ser ampliadas. Timeline e PCA são interativos, offline, com zoom e legenda para isolar classes. Parâmetros de seleção, BACC e timeline ficam na mesma seção da combinação de features/classificador. A timeline usa a largura inteira dessa seção.
+
+## Registros incompletos e olhos abertos/fechados
+
+O relatório sinaliza a falta de BASELINE/BLOCK_END sem bloquear as tentativas internas com
+estímulo e ATTEMPT válidos. Uma tentativa sem ATTENTION ainda pode fornecer as fases marcadas.
+ERP e ERD com baseline de atenção exigem o intervalo de ATTENTION observado. Finais
+truncados e sequências incompletas são auditados em `trials.csv` e `epoch_audit.csv`.
+Uma pausa inferida por duração permite delimitar a janela de tarefa e fica identificada na
+auditoria. A classe de pausa para classificação exige um marcador REST/PAUSE/PAUSA.
+
+Atualize o índice para encontrar os blocos `Repouso_olhos` e revise a inclusão. Os marcadores
+`EYES_OPEN`, `EYES_OPEN_END`, `EYES_CLOSED` e `EYES_CLOSED_END` delimitam a checagem espectral.
+O trecho observável de um período final interrompido pode fornecer PSD descritiva. Quando
+olhos abertos tem fronteiras explícitas, EEG coberto e janelas aprovadas, ele pode servir
+de referência adicional para potenciais comparações espectrais da tarefa. O relatório usa o
+repouso anterior compatível mais próximo, do mesmo sujeito e sessão, com a mesma seleção de
+canais e taxa de amostragem compatível. `open_baseline_trials.csv` registra a variação
+percentual da potência mu/beta e a origem. A referência externa atua só nessa análise
+descritiva. Olhos fechados permanece uma checagem do sinal.
+
+`REST_STIM` é o repouso instruído que possui marcador próprio. `REST` nos dados antigos
+designa a pausa do protocolo; o estado real de repouso não é verificado. Os resultados de
+pausa e repouso instruído aparecem separados, inclusive nos painéis de grupo.
 
 ## Processamento e baseline
 
@@ -130,7 +165,9 @@ Há resultados com papéis distintos:
 
 1. **CV com parâmetros fixos:** cada candidato mantém janela, offset, bandas, features e classificador em todos os folds. Os mesmos conjuntos de trials são usados para todos os candidatos. Relatório geral mostra pontos por fold, boxplot quando há vários folds e média em losango. Janela fica no eixo x, offset nos painéis; bandas, features e hiperparâmetros distinguem condições sem linhas conectando-as. A chave comum aparece uma única vez em apêndice recolhido e em `parameter_combinations.csv`. A melhor média seleciona o modelo fixo de implantação. Esse resultado **é usado na seleção**; não é uma estimativa independente após escolher o melhor candidato.
 2. **CV aninhada independente por bloco:** EM, IM e online têm busca interna e avaliação externa separadas. O parâmetro escolhido pode variar por fold externo porque cada treino é diferente. Ela continua como estimativa separada da estratégia de seleção, não substitui a comparação de parâmetros fixos.
-3. **Online:** uma parametrização é escolhida usando apenas IM_treino anterior, ajustada no treino e aplicada ao bloco online. Métricas online e timeline usam o mesmo modelo fixo e o mesmo processamento causal. A fonte de treino fica registrada. A tabela audita a origem. A busca e calibração usam os dados do IM vinculado. O teste online é avaliado com os parâmetros e a definição de classes já fixados no treino. Como não se conhece necessariamente o modelo efetivamente usado na aquisição, esse teste continua identificado como **proxy de calibração anterior**.
+3. **Online:** uma parametrização é escolhida usando apenas IM_treino anterior, ajustada no treino e aplicada ao bloco online. Métricas online e timeline usam o mesmo modelo fixo e o mesmo processamento causal. A fonte de treino fica registrada. A tabela audita a origem. A busca e calibração usam os dados do IM vinculado. Os online vinculados usam o mesmo modelo reconstruído no IM, com os mesmos canais,
+parâmetros e definição de classes. Se um canal exigido estiver ausente ou excluído no
+online, a transferência fica indisponível e a CV independente do bloco pode prosseguir. Como não se conhece necessariamente o modelo efetivamente usado na aquisição, esse teste continua identificado como **proxy de calibração anterior**.
 
 Todos os splits e a calibração sigmoid separam **trials inteiros**. Janelas internas não são replicações independentes. Transformações aprendidas são ajustadas no treino. Candidatos precisam das classes e suporte temporal; falhas não são transformadas em resultados aprovados.
 
@@ -231,3 +268,8 @@ As fontes abaixo documentam as escolhas de qualidade e apresentação:
 Validação usa dados sintéticos: múltiplos sujeitos, repetições, IM/online, classes ausentes,
 janelas/offsets/bancos de bandas e modelos diferentes. Não há gravações reais neste checkout;
 isso não valida fisiologia, unidades da aquisição ou adequação de limiares em dados reais.
+
+
+O agente de comunicação científica deste projeto fica em
+`.codex/agents/comunicacao-cientifica.toml`, com instruções para revisar a navegação,
+a apresentação dos resultados e a interpretação da dispersão.

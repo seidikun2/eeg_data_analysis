@@ -487,9 +487,19 @@ def test_attention_baseline_and_pca_test_trials(tmp_path):
     assert all(t.legendgroup for t in fig.data)
 
 
-def test_session_screening_repetitions_and_online_channel_loss(tmp_path):
+def test_session_screening_repetitions_and_online_channel_loss(tmp_path, monkeypatch):
     import shutil
     from analyze import batch
+    import decoding_report
+
+    fit = decoding_report.fit_transfer
+    fits = []
+
+    def tracked_fit(training, *args, **kwargs):
+        fits.append(training.row.run_id)
+        return fit(training, *args, **kwargs)
+
+    monkeypatch.setattr(decoding_report, "fit_transfer", tracked_fit)
     control=synthetic(tmp_path,n=8)
     source=tmp_path/'AB01'/'S1'/'IM_treino'
     shutil.copytree(source,source.with_name('EM_treino'))
@@ -499,12 +509,17 @@ def test_session_screening_repetitions_and_online_channel_loss(tmp_path):
         shutil.copyfile(path,path.with_name(path.name.replace('120000','123000')))
     for path in list(online.glob('*.csv')):
         path.rename(path.with_name(path.name.replace('120000','130000')))
+    without_feedback = source.with_name("online_sem_feedback")
+    without_feedback.mkdir()
+    for path in online.glob("*.csv"):
+        for stamp in ("131000", "132000"):
+            shutil.copyfile(path, without_feedback / path.name.replace("130000", stamp))
     indexed=scan(tmp_path,control)
     indexed['include']=True
     online_row = indexed.block_type == "online_com_feedback"
     indexed.loc[online_row, "bad_channels"] = "C3"
     linked = indexed[(indexed.block_type == "IM_treino") & indexed.stamp.str.endswith("123000")].iloc[0]
-    indexed.loc[online_row, "train_run_id"] = linked.run_id
+    indexed.loc[indexed.block_type.str.startswith("online_"), "train_run_id"] = linked.run_id
     indexed.to_csv(control,index=False)
     cfg=quick_config()
     cfg['classifiers']=['lda','svm_linear']
@@ -512,27 +527,34 @@ def test_session_screening_repetitions_and_online_channel_loss(tmp_path):
     output=tmp_path/'reports'
     results=batch(tmp_path,control,output,cfg,mode='classification',protocols=['left_right'],
                   progress=lambda done,total,eta,name: progress.append((done,total,eta)))
-    assert len(results)==4 and all(r['status']=='ok' for r in results)
-    assert progress[-1]==(4,4,0)
+    assert len(results)==6 and all(r['status']=='ok' for r in results)
+    assert progress[-1]==(6,6,0)
     assert all(p[2]>=0 for p in progress)
     screening=next(r for r in results if r['block_type']=='EM_treino')
     assert all(m['status'] == 'ok' and m['validation'] == 'nested_trial_cv' for m in screening['classification'])
     test=next(r for r in results if r['block_type']=='online_com_feedback')
-    assert all(metric["status"] == "ok" for metric in test["classification"])
-    assert {metric["validation"] for metric in test["classification"]} == {"nested_trial_cv", "prior_calibration_proxy"}
-    assert all("123000" in metric["train_source"] for metric in test["classification"]
-               if metric["validation"] == "prior_calibration_proxy")
+    block_cv = [m for m in test["classification"] if m["validation"] == "nested_trial_cv"]
+    proxy = [m for m in test["classification"] if m["validation"] == "prior_calibration_proxy"]
+    assert block_cv and all(m["status"] == "ok" for m in block_cv)
+    assert proxy and all("exige canais indisponíveis no online: C3" in m["status"] for m in proxy)
     assert test['bad_channels']==['C3']
+    successful = [r for r in results if r["block_type"] == "online_sem_feedback"]
+    assert len(successful) == 2
+    for target in successful:
+        transferred = [m for m in target["classification"] if m["validation"] == "prior_calibration_proxy"]
+        assert len(transferred) == 2 and all(m["status"] == "ok" for m in transferred)
+        assert all(m["train_source"] == linked.run_id for m in transferred)
+    assert fits == [linked.run_id, linked.run_id]  # once per classifier for both online repetitions
     assert all(r['total_epochs']==8 for r in results)
     session=output/'session_Brasil_AB01_S1.html'
     assert session.exists() and 'Performance junto à qualidade' in session.read_text()
     comparison=pd.read_csv(output/'comparison_runs.csv')
-    assert comparison.run_id.nunique() == 4  # per-block CV includes EM and online
+    assert comparison.run_id.nunique() == 6  # per-block CV includes EM and online
     for result in results:
         assert (output/result['run_id']/'check.html').exists()
     import json
     qc=json.loads((output/test['run_id']/'parameters_qc.json').read_text())['qc']
-    assert 'C3' not in qc['transfer_channels']
+    assert 'transfer_channels' not in qc
     assert 'C3' in qc['channels']  # original record is preserved for quality/snapshot
 
 

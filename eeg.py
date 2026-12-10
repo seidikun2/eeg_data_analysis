@@ -30,7 +30,7 @@ COLORS      = {
     "REST": "#4D4D4D", "ATTENTION": "#009E73",
     "REST_STIM": "#CC79A7", "MOVE": "#E69F00",
 }
-BLOCKS      = ["IM_treino", "EM_treino", "online_com_feedback", "online_sem_feedback"]
+BLOCKS      = ["repouso_olhos", "IM_treino", "EM_treino", "online_com_feedback", "online_sem_feedback"]
 PROTOCOLS   = {
     "left_right": ["LEFT", "RIGHT"],
     "rest_move": ["REST", "MOVE"],
@@ -85,7 +85,7 @@ def save_table(frame, path):
 
 def scan(root, control):
     from acquisition_metadata import (
-        EDITABLE, acquisition_rows, block_type,
+        EDITABLE, acquisition_rows, block_type, leg_stage,
         link_proposals, recording_metadata,
     )
 
@@ -142,6 +142,9 @@ def scan(root, control):
         if previous:
             seen_old.add(previous["run_id"])
             row["block_type"] = block_type(row["block_type"])
+        row["stage"] = leg_stage(signal.stem, block) or row.get("stage", "")
+        if row["block_type"] == "UNKNOWN" and kind in BLOCKS:
+            row["block_type"] = kind
         row.update(run_id=rid, signal_path=relative, marker_path=marker.relative_to(root).as_posix(),
                    available=marker.is_file(), acquisition_status=metadata.get("status")
                    or previous.get("acquisition_status") or previous.get("status", ""))
@@ -167,7 +170,7 @@ def scan(root, control):
 
 
 def read_control(control):
-    from acquisition_metadata import block_type, link_proposals
+    from acquisition_metadata import block_type, leg_stage, link_proposals
 
     frame = pd.read_csv(control, keep_default_na=False, dtype=str)
     if frame.run_id.duplicated().any() or frame.run_id.str.contains(r"[/\\]").any() or frame.run_id.isin(["", ".", ".."]).any():
@@ -175,6 +178,12 @@ def read_control(control):
     if "project" not in frame:
         frame["project"] = frame.signal_path.map(project_name)
     frame["block_type"] = frame.block_type.map(block_type)
+    inferred = frame.signal_path.map(lambda path: Path(path).stem.split("_signal_", 1)[0]).map(block_type)
+    frame["block_type"] = frame.block_type.where(~frame.block_type.eq("UNKNOWN"), inferred)
+    if "stage" not in frame:
+        frame["stage"] = ""
+    stages = frame.signal_path.map(lambda path: leg_stage(Path(path).stem, Path(path).parent.name))
+    frame["stage"] = stages.where(stages.ne(""), frame.stage)
     frame = link_proposals(frame)
     return frame
 
@@ -191,40 +200,50 @@ def selection(control, subjects=None, sessions=None, blocks=None, runs=None, pro
 
 
 def trials_from_markers(markers, signal_end, duration):
-    trials    = []
+    trials = []
     attention = stimulus = np.nan
-    cls       = "UNKNOWN"
+    cls = "UNKNOWN"
+    end = signal_end
     for row in markers.itertuples():
-        label = str(row.label)
-        time  = float(row.lsl_time_s)
-        if label == "ATTENTION":
-            attention, stimulus, cls = time, np.nan, "UNKNOWN"
+        label = str(row.label).strip().upper()
+        time = float(row.lsl_time_s)
+        if label == "BLOCK_END":
+            end = min(end, time)
+            break
+        if label in {"BASELINE", "BLOCK_START", "ATTENTION"}:
+            attention = time if label == "ATTENTION" else np.nan
+            stimulus, cls = np.nan, "UNKNOWN"
         elif label in {"REST_STIM", "REST_MI_STIM"} or label.endswith("_MI_STIM"):
-            cls      = "REST_STIM" if label in {"REST_STIM", "REST_MI_STIM"} else label.removesuffix("_MI_STIM")
+            cls = "REST_STIM" if label in {"REST_STIM", "REST_MI_STIM"} else label.removesuffix("_MI_STIM")
             stimulus = time
         elif label == "ATTEMPT":
             trials.append(dict(trial=len(trials), trial_class=cls, attention_start=attention,
                                stimulus_start=stimulus, attempt_start=time, pause_start=np.nan,
                                pause_source="inferred"))
             attention = stimulus = np.nan
-            cls       = "UNKNOWN"
-        elif label in {"REST", "PAUSE", "PAUSA"} and trials and np.isnan(trials[-1]["pause_start"]):
-            trials[-1].update(pause_start=time, pause_source="marker")
-    if not trials:
-        raise ValueError("Nenhum ATTEMPT encontrado nos marcadores.")
-    frame                  = pd.DataFrame(trials)
+            cls = "UNKNOWN"
+        elif label in {"REST", "PAUSE", "PAUSA"}:
+            if trials and np.isnan(trials[-1]["pause_start"]):
+                trials[-1].update(pause_start=time, pause_source="marker")
+            attention = stimulus = np.nan
+            cls = "UNKNOWN"
+    frame = pd.DataFrame(trials, columns=["trial", "trial_class", "attention_start", "stimulus_start",
+                                         "attempt_start", "pause_start", "pause_source"])
     frame["attention_end"] = frame.stimulus_start
-    frame["stimulus_end"]  = frame.attempt_start
-    frame["pause_start"]   = frame.pause_start.fillna(frame.attempt_start + duration)
-    frame["attempt_end"]   = frame.pause_start
-    frame["pause_end"]     = frame.attention_start.shift(-1).fillna(signal_end)
-    frame["valid"]         = (
-        frame.trial_class.isin(["LEFT", "RIGHT", "BOTH", "REST_STIM"])
-        & (frame.attention_start < frame.stimulus_start)
-        & (frame.stimulus_start < frame.attempt_start)
-        & (frame.attempt_start < frame.attempt_end)
-        & (frame.attempt_end <= frame.pause_end)
-    )
+    frame["stimulus_end"] = frame.attempt_start
+    frame["pause_start"] = frame.pause_start.fillna(frame.attempt_start + duration)
+    frame["attempt_end"] = frame.pause_start
+    known_start = frame.attention_start.fillna(frame.stimulus_start).fillna(frame.attempt_start)
+    frame["pause_end"] = known_start.shift(-1).fillna(end).clip(upper=end)
+    known_class = frame.trial_class.isin(["LEFT", "RIGHT", "BOTH", "REST_STIM"])
+    stim_valid = frame.stimulus_start < frame.attempt_start
+    attention_valid = frame.attention_start.isna() | (frame.attention_start < frame.stimulus_start)
+    complete = (frame.attempt_start < frame.attempt_end) & (frame.attempt_end <= frame.pause_end)
+    frame["valid"] = known_class & stim_valid & attention_valid & complete
+    frame["marker_issue"] = np.select(
+        [~known_class | ~stim_valid, ~attention_valid, ~complete, frame.attention_start.isna()],
+        ["Estímulo de classe ausente ou fora de ordem", "ATTENTION fora de ordem",
+         "ATTEMPT truncado ou fora dos limites", "Sem ATTENTION; fases marcadas preservadas"], default="")
     return frame
 
 
@@ -354,14 +373,16 @@ def load_run(root, row, cfg):
         raise ValueError("h_freq precisa ser menor que Nyquist.")
     if not np.isfinite(markers.lsl_time_s.to_numpy(float)).all():
         raise ValueError("Timestamp de marcador inválido.")
-    markers = markers.sort_values("lsl_time_s").reset_index(drop=True)
+    markers = markers.sort_values("lsl_time_s", kind="stable").reset_index(drop=True)
+    markers["label"] = markers.label.astype(str).str.strip().str.upper()
     outside = (markers.lsl_time_s < times[0]) | (markers.lsl_time_s > times[-1])
     marker_bounds = dict(outside_count=int(outside.sum()),
                          before_s=float(max(0, times[0] - markers.lsl_time_s.min())),
                          after_s=float(max(0, markers.lsl_time_s.max() - times[-1])))
-    if not markers.lsl_time_s.between(times[0], times[-1]).any():
-        raise ValueError("Nenhum marcador sobrepõe o sinal; conferir relógios LSL.")
-    if outside.any():
+    overlaps = markers.lsl_time_s.between(times[0], times[-1]).any()
+    if not overlaps:
+        warnings.warn("Nenhum marcador sobrepõe o sinal; apenas qualidade do EEG disponível.", RuntimeWarning)
+    elif outside.any():
         warnings.warn("Marcadores nas bordas/fora do sinal: registrados no QC, sem deslocar ou recortar timestamps.", RuntimeWarning)
     source_sfreq, source_samples = sfreq, len(times)
     source_peak_to_peak = dict(zip(names, np.ptp(data, axis=1) * 1e6))
@@ -402,8 +423,19 @@ def load_run(root, row, cfg):
         clean.set_eeg_reference("average", projection=False, verbose=False)
     elif cfg["reference"] != "original":
         raise ValueError("reference deve ser average ou original.")
-    trials   = trials_from_markers(markers, times[-1], cfg["attempt_duration"])
-    trials["valid"] &= trials.attempt_start.between(times[0], times[-1])
+    from resting import eye_intervals
+    eye_states = eye_intervals(markers, times[0], times[-1])
+    is_rest = bool(eye_states)
+    start_labels = {"EYES_OPEN", "EYES_CLOSED"} if is_rest else {"BASELINE", "BLOCK_START"}
+    present_labels = set(markers.label)
+    missing_edges = [name for name, present in (("início", bool(start_labels & present_labels)),
+                                                 ("fim", "BLOCK_END" in present_labels)) if not present]
+    marker_status = "Sem marcadores sobrepostos" if not overlaps else (
+        "Sem marcador de " + " e ".join(missing_edges) if missing_edges else "Início e fim marcados")
+    trials = trials_from_markers(markers, times[-1], cfg["attempt_duration"])
+    supported = trials.attempt_start.between(times[0], times[-1])
+    trials.loc[~supported, "marker_issue"] = "ATTEMPT fora da cobertura do EEG"
+    trials["valid"] &= supported
     trials["manual_exclusion"] = False
     qc = dict(source_line_noise_percent=source_line_noise, source_peak_to_peak_uv=source_peak_to_peak, project=project, source_sfreq=source_sfreq, source_samples=source_samples, decimation=factor, ignored_zero_trigger=ignored_trigger, sfreq=sfreq, n_samples=len(times), duration_s=float(times[-1] - times[0]),
               jitter_p99=jitter, timestamp_drift_s=drift, timing=timing, montage=montage, signal_columns=cols, marker_bounds=marker_bounds, channels=names, bad_channels=bads,
@@ -412,7 +444,8 @@ def load_run(root, row, cfg):
               flat_step_fraction=dict(zip(names, np.mean(np.abs(np.diff(data, axis=1)) < 1e-12, axis=1))),
               n_trials=len(trials), invalid_or_excluded=int((~trials.valid).sum()),
               inferred_pauses=int((trials.pause_source == "inferred").sum()),
-              marker_counts=markers.label.value_counts().to_dict())
+              marker_counts=markers.label.value_counts().to_dict(), marker_status=marker_status,
+              eye_intervals=eye_states)
     return curate_trials(Run(row, raw, clean, times, trials, qc), row.get("exclude_trials", ""))
 
 

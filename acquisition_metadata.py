@@ -81,15 +81,27 @@ def recording_metadata(signal, table):
 
 def block_type(value):
     name = str(value).strip().lower().replace("-", "_").replace(" ", "_")
-    if name.startswith("im_treino"):
+    if re.search(r"(^|_)(repouso_olhos|olhos_abertos|olhos_fechados|resting)(_|$)", name):
+        return "repouso_olhos"
+    if re.search(r"(^|_)im_treino(_|$)", name):
         return "IM_treino"
-    if name.startswith("em_treino"):
+    if re.search(r"(^|_)em_treino(_|$)", name):
         return "EM_treino"
     if "sem_feedback" in name or "no_feedback" in name or "without_feedback" in name or "nofeedback" in name:
         return "online_sem_feedback"
     if "com_feedback" in name or "with_feedback" in name or re.search(r"(^|_)pca($|_)", name):
         return "online_com_feedback"
-    return "online_definir" if name.startswith(("online", "im_online")) else "UNKNOWN"
+    return "online_definir" if re.search(r"(^|_)online(_|$)", name) else "UNKNOWN"
+
+
+def leg_stage(*titles):
+    """Infer an experimental modality only from explicit title tokens."""
+    name = "_".join(str(title).lower().replace("-", "_").replace(" ", "_") for title in titles)
+    matches = [stage for stage, tokens in {
+        "single_target": r"single_target|uma_perna|1_perna|one_leg",
+        "two_legs": r"two_legs|duas_pernas|2_pernas",
+    }.items() if re.search(rf"(^|_)({tokens})(_|$)", name)]
+    return matches[0] if len(matches) == 1 else ""
 
 
 def chronological(frame):
@@ -110,7 +122,7 @@ def link_proposals(frame):
     for _, session in frame.groupby(["project", "subject", "session"], sort=False):
         cycle, feedback_seen = 1, set()
         for index, row in session.iterrows():
-            if row.block_type == "IM_treino" and feedback_seen == {"online_com_feedback", "online_sem_feedback"}:
+            if row.block_type == "IM_treino" and feedback_seen:
                 cycle += 1
                 feedback_seen.clear()
             if row.block_type.startswith("online_"):
@@ -144,13 +156,18 @@ def training_link(row, frame):
         same = same[same.group.isin((group, "", "UNASSIGNED"))]
     stage = row.get("stage", "")
     if stage in ("single_target", "two_legs") and "stage" in same:
-        same = same[~same.stage.isin(("single_target", "two_legs")) | same.stage.eq(stage)]
+        if explicit or cycle:
+            same = same[~same.stage.isin(("single_target", "two_legs")) | same.stage.eq(stage)]
+        else:
+            same = same[same.stage.eq(stage)]
     if "available" in same:
         same = same[same.available.astype(str).str.strip().str.lower().isin(("true", "1", "yes", "sim"))]
     if explicit:
         selected = same[same.run_id == explicit]
         return (selected.iloc[0], "Vínculo explícito") if len(selected) == 1 else (None, "Vínculo inválido: exigir IM incluído e anterior da mesma sessão e ciclo")
     if len(same) == 1:
+        if stage in ("single_target", "two_legs") and not cycle:
+            return same.iloc[0], "IM anterior único da mesma modalidade"
         return same.iloc[0], "Proposta única; confirme train_run_id" if cycle else "Proposta única; ciclo desconhecido"
     if len(same) > 1:
         return None, "Ambíguo: múltiplos IM anteriores; defina ciclo e train_run_id"

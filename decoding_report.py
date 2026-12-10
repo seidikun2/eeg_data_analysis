@@ -15,9 +15,15 @@ from reporting import combine_sections, metric_table, timeline_plot
 def missing_classes(run, accepted, protocol, rest=None):
     if rest is None:
         rest = "REST_STIM" if (run.trials.trial_class == "REST_STIM").any() else "REST"
-    available = {phase_target(t.trial_class, segment, protocol, rest)
-                 for t in run.trials.itertuples() if t.valid and t.trial in accepted
-                 for segment in ("ATTENTION", "ATTEMPT", "PAUSE")}
+    available = set()
+    for trial in run.trials.itertuples():
+        if not trial.valid or trial.trial not in accepted:
+            continue
+        available.add(phase_target(trial.trial_class, "ATTEMPT", protocol, rest))
+        if np.isfinite(trial.attention_start):
+            available.add(phase_target(trial.trial_class, "ATTENTION", protocol, rest))
+        if trial.pause_source == "marker":
+            available.add(phase_target(trial.trial_class, "PAUSE", protocol, rest))
     return set(PROTOCOLS[protocol]) - available
 
 
@@ -52,7 +58,7 @@ def classify_block(run, epochs, transfer_run, transfer_epochs, training, train_s
                 for validation, target, kept, source, input_key in evaluations:
                     proxy = validation == "prior_calibration_proxy"
                     metric = dict(protocol=protocol, pipeline=variant, classifier=classifier,
-                                  validation=validation, train_source=source)
+                                  validation=validation, train_source=source, rest_reference="")
                     metrics.append(metric)
                     label = "IM → online · proxy" if proxy else "CV aninhada · dentro do bloco"
                     prefix = f"{variant}_{classifier}_" if proxy or not is_online else f"block_cv_{variant}_{classifier}_"
@@ -62,6 +68,8 @@ def classify_block(run, epochs, transfer_run, transfer_epochs, training, train_s
                     accepted = set(kept.metadata.trial)
                     train = training[0] if proxy else target
                     rest = "REST_STIM" if train.trials.trial_class.eq("REST_STIM").any() else "REST"
+                    metric["rest_reference"] = {"rest_move": "PAUSA", "reststim_move": "REST_STIM",
+                                                "rest_left_right": "REST_STIM" if rest == "REST_STIM" else "PAUSA"}.get(protocol, "")
                     missing_train = missing_classes(*training, protocol, rest) if proxy else set()
                     missing_target = missing_classes(target, accepted, protocol, rest)
                     if missing_train or missing_target:
@@ -92,7 +100,7 @@ def classify_block(run, epochs, transfer_run, transfer_epochs, training, train_s
                         summary, predictions, _ = result
                         fixed = [{**record, "cv_source_run": source} for record in summary["fixed_parameter_cv"]]
                         summary = {**summary, "train_source": source, "pipeline": variant, "classifier": classifier,
-                                   "fixed_parameter_cv": fixed}
+                                   "fixed_parameter_cv": fixed, "rest_reference": metric["rest_reference"]}
                         save_result((summary, predictions, result[2]), directory, prefix)
                         save_figure(classifier_figure(summary, predictions, cfg), directory,
                                     f"classificacao_{prefix}{protocol}", cfg, report, title=f"{protocol} · {label}")

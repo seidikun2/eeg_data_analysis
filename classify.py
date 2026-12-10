@@ -86,7 +86,8 @@ def phase_target(cls, phase, protocol, rest_source):
 
 def trial_signal(run, trial, cfg, params, picks):
     sfreq = run.raw.info["sfreq"]
-    lo = max(0, int(round((trial.attention_start - run.times[0]) * sfreq)))
+    context_start = trial.attention_start if np.isfinite(trial.attention_start) else trial.stimulus_start
+    lo = max(0, int(round((context_start - run.times[0]) * sfreq)))
     hi = min(run.raw.n_times, int(round((trial.pause_end - run.times[0]) * sfreq)))
     segment = run.raw.get_data(picks=picks, start=lo, stop=hi)
     for frequency in cfg["notch"]:
@@ -138,7 +139,9 @@ def windows(run, cfg, params, protocol, accepted, rest_source=None):
                   ("PAUSE", trial.pause_start, trial.pause_end)]
         for phase, start, end in phases:
             target = phase_target(trial.trial_class, phase, protocol, rest_source)
-            if target is None:
+            if target is None or not np.isfinite(start) or not np.isfinite(end):
+                continue
+            if phase == "PAUSE" and trial.pause_source != "marker":
                 continue
             start = max(start + params["offset"], run.times[0])
             end    = min(end, start + cfg["attempt_duration"] - params["offset"])
@@ -235,13 +238,14 @@ def full_block_prediction(model, run, cfg, params, role):
     filtered, starts, size = block_windows(run, cfg, params)
     records = []
     sfreq = run.raw.info["sfreq"]
+    starts_with_marker = run.trials.attention_start.fillna(run.trials.stimulus_start)
     for chunk in range(0, len(starts), 256):
         selected = starts[chunk:chunk + 256]
         X = np.stack([filtered[:, :, first:first + size] for first in selected])
         probabilities = model.predict_proba(X)
         for first, probs in zip(selected, probabilities):
             end = run.times[0] + (first + size) / sfreq
-            matches = run.trials[(run.trials.attention_start <= end) & (run.trials.pause_end > end)]
+            matches = run.trials[(starts_with_marker <= end) & (run.trials.pause_end > end)]
             trial = matches.iloc[-1] if len(matches) else None
             records.append(dict(trial=int(trial.trial) if trial is not None else -1,
                                 trial_class=trial.trial_class if trial is not None else "INTERVAL",

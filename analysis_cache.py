@@ -35,7 +35,7 @@ def prepared_run(root, row, cfg, cache):
     files = {name: file_digest(Path(root) / row[name]) for name in ("signal_path", "marker_path")}
     inputs = {name: row.get(name, "") for name in ("project", "bad_channels")}
     key = cache.key("preprocessing", [files, inputs, config_part(cfg, PREPROCESSING)],
-                    ["eeg.py", "analysis_cache.py"], SIGNAL_DEPS)
+                    ["eeg.py", "analysis_cache.py", "resting.py"], SIGNAL_DEPS)
     run = cache.get("preprocessing", key, lambda _: load_run(root, row.reindex([*inputs, *files], fill_value=""), cfg))
     exclusions = row.get("exclude_trials", "")
     current = curate_trials(replace(run, row=row), exclusions)

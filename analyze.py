@@ -23,12 +23,13 @@ import mne
 import numpy as np
 import pandas as pd
 
-from reporting import Report, timeline_plot, batch_comparison
+from reporting import Report, timeline_plot, batch_comparison, report_navigation
 from analysis_views import stacked_snapshot, epoch_panels, erp_baseline, tangent_pca, robust_limit, spectral_figures
 from eeg import COLORS, PROTOCOLS, load_run, make_epochs, read_control, scan, selection, settings, truth
 from acquisition_metadata import PRESENTATION, training_link
 from analysis_cache import EPHYS, FIGURE_DEPS, MODEL_DEPS, config_part, prepared_run
 from checkpoints import Checkpoints
+from resting import baseline_figure, eye_spectra, eye_spectra_figure, relative_to_open, usable_channels
 
 plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 12, "axes.spines.top": False,
                      "axes.spines.right": False, "savefig.bbox": "tight", "pdf.fonttype": 42})
@@ -223,23 +224,43 @@ def tfr_figures(power, cfg):
     if power is None:
         return []
     classes   = list(power.event_id)
-    topo, tax = plt.subplots(2, len(classes), figsize=(3.5 * len(classes), 6), squeeze=False, layout="constrained")
-    active    = (power.times >= cfg["active"][0]) & (power.times <= cfg["active"][1])
-    maps      = []
-    for band in ["mu", "beta"]:
+    bands = ("mu", "beta")
+    topo, axes = plt.subplots(4, len(classes), figsize=(3.0 * len(classes), 9),
+                             squeeze=False, layout="constrained")
+    active = (power.times >= cfg["active"][0]) & (power.times <= cfg["active"][1])
+    maps = {}
+    for band in bands:
         mask = (power.freqs >= cfg[band][0]) & (power.freqs < cfg[band][1])
         if not mask.any():
             raise ValueError(f"Grade TFR sem frequências na banda {band}.")
-        maps.extend([power[c].data[:, :, mask, :][:, :, :, active].mean(axis=(0, 2, 3)) * 100 for c in classes])
-    limit = max(1, float(np.max(np.abs(maps))))
-    for index, (ax, values) in enumerate(zip(tax.ravel(), maps)):
-        im, _ = mne.viz.plot_topomap(values, power.info, axes=ax, show=False, cmap="RdBu_r",
-                                    vlim=(-limit, limit), contours=0, image_interp="linear", extrapolate="local")
-        cls   = classes[index % len(classes)]
-        band  = ["mu", "beta"][index // len(classes)]
-        ax.set_title(f"{cls} · {band}", color=COLORS[cls])
-    topo.colorbar(im, ax=tax.ravel().tolist(), label="ERD/ERS (%)")
-    topo.suptitle(f"ATTEMPT {cfg['active']} s · mu {cfg['mu']} / beta {cfg['beta']} Hz\nBaseline: {cfg['erd_baseline_mode']} (baseline_audit.csv) · escala comum")
+        for cls in classes:
+            maps[band, cls] = power[cls].data[:, :, mask, :][..., active].mean(axis=(2, 3)) * 100
+    mean_limit = max(1, max(np.abs(values.mean(axis=0)).max() for values in maps.values()))
+    sd_limit = max(1, max((values.std(axis=0, ddof=1).max() for values in maps.values() if len(values) > 1), default=0))
+    for bi, band in enumerate(bands):
+        mean_image = sd_image = None
+        for ci, cls in enumerate(classes):
+            data = maps[band, cls]
+            for offset, label, values, cmap, limits in (
+                (0, "Média", data.mean(axis=0), "RdBu_r", (-mean_limit, mean_limit)),
+                (1, "DP", data.std(axis=0, ddof=1) if len(data) > 1 else None, "magma", (0, sd_limit)),
+            ):
+                ax = axes[2 * bi + offset, ci]
+                ax.set_title(f"{cls} · {band} · {label} (n={len(data)})", color=COLORS[cls])
+                if values is None:
+                    ax.text(.5, .5, "DP indisponível", ha="center", transform=ax.transAxes)
+                    ax.set_axis_off()
+                    continue
+                image, _ = mne.viz.plot_topomap(values, power.info, axes=ax, show=False, cmap=cmap,
+                                                vlim=limits, contours=0, image_interp="linear", extrapolate="local")
+                if offset:
+                    sd_image = image
+                else:
+                    mean_image = image
+        topo.colorbar(mean_image, ax=list(axes[2 * bi]), label="Média (% ERD/ERS)")
+        if sd_image is not None:
+            topo.colorbar(sd_image, ax=list(axes[2 * bi + 1]), label="DP (pontos percentuais)")
+    topo.suptitle(f"ATTEMPT {cfg['active']} s · mu {cfg['mu']} / beta {cfg['beta']} Hz\nBaseline {cfg['erd_baseline_mode']} · dispersão entre trials")
     return [("topografias_mu_beta", topo)]
 
 
@@ -258,12 +279,13 @@ def classifier_figure(summary, predictions, cfg):
         axes[1].boxplot([scores],positions=[0],widths=.4,showfliers=False)
     axes[1].scatter((np.linspace(-.12, .12, len(scores)) if len(scores)>1 else [0]), scores, color="0.3")
     if len(scores)>1:
-        axes[1].scatter([0],[np.mean(scores)],color='#0072B2',marker='D',label='Média dos folds')
+        axes[1].scatter([0],[np.mean(scores)],color='#0072B2',marker='D',label='Média dos folds · caixa = IQR')
         axes[1].legend()
     axes[1].set_xticks([0], ["Teste online único" if summary["validation"] == "prior_calibration_proxy" else "CV aninhada · folds dependentes"])
     axes[1].axhline(summary["chance"], color="0.5", ls="--")
     axes[1].set(ylim=(0, 1), xlabel="Dispersão dos folds · sem inferência independente", ylabel="Balanced accuracy", title=f"BA agrupada: {summary['balanced_accuracy']:.3f}")
-    fig.suptitle(f"{summary['protocol']} · {summary['validation']} · fonte REST: {summary['rest_source']}")
+    rest = summary.get("rest_reference", "")
+    fig.suptitle(" · ".join(filter(None, (summary["protocol"], summary["validation"], rest))))
     return fig
 
 
@@ -290,7 +312,9 @@ def detailed_trials(run, before, directory):
 
 def calibration_row(row, included):
     source, status = training_link(row, included)
-    if source is None or (not str(row.get("cycle", "")).strip() and not str(row.get("train_run_id", "")).strip()):
+    identified = str(row.get("cycle", "")).strip() or str(row.get("train_run_id", "")).strip()
+    same_modality = source is not None and row.get("stage") in ("single_target", "two_legs") and source.get("stage") == row.get("stage")
+    if source is None or not (identified or same_modality):
         raise ValueError(f"{status}. Confirme o ciclo e/ou train_run_id na tabela.")
     return source
 
@@ -307,46 +331,46 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
     classification_run, classification_epochs = run, epochs
     training, training_epochs, train_source, transfer_error, transfer_key = None, None, "", "", ""
     is_online = row.block_type.startswith("online_")
+    is_rest = row.block_type == "repouso_olhos" or (bool(run.qc["eye_intervals"]) and run.trials.empty)
     transfer_source_key = ""
     if is_online and accepted_count:
         try:
             source = calibration_row(row, included)
             with running_stage("Leitura e épocas do IM vinculado"):
-                train_run, _, source_key, _ = prepared_run(root, source, cfg, cache)
+                train_run, (_, training_epochs, _), source_key, _ = prepared_run(root, source, cfg, cache)
+            if training_epochs is None or not len(training_epochs):
+                raise ValueError("IM vinculado sem épocas aceitas.")
+            names = usable_channels(train_run)
+            missing = set(names) - set(usable_channels(run))
+            if missing:
+                raise ValueError("Modelo do IM exige canais indisponíveis no online: " + ", ".join(sorted(missing)))
             transfer_key = cache.key("transfer-inputs", [epochs_key, source_key],
                                      ["analyze.py", "eeg.py"], MODEL_DEPS)
-            def prepare_transfer(_):
-                names = [name for name in run.raw.ch_names if name not in run.raw.info["bads"]
-                         and name in train_run.raw.ch_names and name not in train_run.raw.info["bads"]]
-                if len(names) < 3:
-                    raise ValueError("Menos de três canais comuns utilizáveis entre treino e teste.")
-                transformed = []
-                for item in (run, train_run):
-                    raw = item.raw.copy().pick(names)
-                    clean = raw.copy()
-                    notch = [f for f in cfg["notch"] if f < raw.info["sfreq"] / 2]
-                    if notch:
-                        clean.notch_filter(notch, picks="eeg", verbose=False)
-                    clean.filter(cfg["l_freq"], cfg["h_freq"], picks="eeg", verbose=False)
-                    if cfg["reference"] == "average":
-                        clean.set_eeg_reference("average", projection=False, verbose=False)
-                    target = replace(item, row=item.row.iloc[:0], raw=raw, clean=clean)
-                    _, kept, _ = make_epochs(target, cfg)
-                    transformed.append((target, kept))
-                return names, transformed
 
-            with running_stage("Preparação dos canais comuns ao IM e online"):
-                names, transformed = cache.get("transfer-inputs", transfer_key, prepare_transfer)
-            (classification_run, classification_epochs), (train_run, training_epochs) = transformed
+            def prepare_transfer(_):
+                raw = run.raw.copy().pick(names)
+                clean = raw.copy()
+                notch = [f for f in cfg["notch"] if f < raw.info["sfreq"] / 2]
+                if notch:
+                    clean.notch_filter(notch, picks="eeg", verbose=False)
+                clean.filter(cfg["l_freq"], cfg["h_freq"], picks="eeg", verbose=False)
+                if cfg["reference"] == "average":
+                    clean.set_eeg_reference("average", projection=False, verbose=False)
+                target = replace(run, row=run.row.iloc[:0], raw=raw, clean=clean)
+                _, kept, _ = make_epochs(target, cfg)
+                return target, kept
+
+            with running_stage("Preparação do online com os canais fixos do IM"):
+                classification_run, classification_epochs = cache.get("transfer-inputs", transfer_key, prepare_transfer)
             classification_run = replace(classification_run, row=row)
-            train_run = replace(train_run, row=source)
             run.qc["transfer_channels"] = names
             run.qc["transfer_excluded_channels"] = [c for c in run.raw.ch_names if c not in names]
             training = (train_run, set(training_epochs.metadata.trial))
-            transfer_source_key = cache.key("transfer-source", [source_key, names], ["analyze.py"], MODEL_DEPS)
+            transfer_source_key = source_key
             train_source = source.run_id
             stage_keys["transfer_inputs"] = transfer_key
         except (ValueError, OSError) as exc:
+            training_epochs = None
             transfer_error = str(exc)
             (directory / "transfer_inputs_traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
     metadata["used_train_run_id"] = train_source
@@ -354,14 +378,26 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
     run.trials.to_csv(directory / "trials.csv", index=False)
     project = row.get('project','Brasil')
     project_short = {"Brasil":"BR","Italia":"IT"}.get(project,project)
-    report = Report(f"{project_short} · {row.subject} · {row.session} · {row.block_type} · {row.run_id}")
+    block_title = {"repouso_olhos": "Olhos abertos e fechados", "EM_treino": "Execução motora",
+                   "IM_treino": "Imagética motora", "online_com_feedback": "Online com feedback",
+                   "online_sem_feedback": "Online sem feedback"}.get(row.block_type, row.block_type)
+    modality = {"single_target": "Uma perna", "two_legs": "Duas pernas"}.get(row.get("stage"), "")
+    title = " · ".join(filter(None, (project_short, row.subject, row.session, block_title, modality)))
+    navigation = report_navigation(project, row.subject, row.session, block=True)
+    metadata["marker_status"] = run.qc["marker_status"]
+    report = Report(title, navigation=navigation)
     provenance = dict(config=cfg, qc=run.qc, control=row.to_dict(), files_sha256=files,
                       versions=cache.versions, checkpoints=stage_keys)
-    report.add_html(pd.DataFrame(metadata.items(), columns=["Aquisição", "Valor"]).to_html(index=False),
-                    "Resumo · metadados e curadoria")
-    report.add_html(f"<p>Épocas totais (ATTEMPT): <strong>{len(run.trials)}</strong>; elegíveis: {len(audit)}; aceitas: {accepted_count}; "
-                    f"rejeitadas após elegibilidade: {int((~audit.accepted).sum())}; exclusões manuais: {int(run.trials.manual_exclusion.sum())}. "
-                    f"Canais excluídos: {html.escape(', '.join(run.raw.info['bads']) or 'nenhum')}.</p>", 'Resumo · registro e épocas')
+    report.add_html(
+        '<div class="cards">' + "".join(
+            f'<div class="card"><strong>{value}</strong>{label}</div>'
+            for label, value in (("Duração", f'{run.qc["duration_s"]:.1f} s'), ("Canais", len(usable_channels(run))),
+                                 ("Trials detectados", len(run.trials)), ("Épocas aceitas", accepted_count))
+        ) + f'</div><p>{html.escape(metadata["marker_status"])}. '
+        f'{int((~audit.accepted).sum())} rejeitadas após elegibilidade; '
+        f'{int(run.trials.manual_exclusion.sum())} exclusões manuais.</p>', "Resumo do bloco")
+    acquisition = pd.DataFrame({**metadata, "registro": row.run_id}.items(), columns=["Aquisição", "Valor"])
+    report.add_html(acquisition.to_html(index=False), "Metadados e curadoria", collapsible=True)
     processing = dict(Unidade=f"CSV × {cfg['scale_to_volts']} → V; exibição µV", Referência=cfg['reference'],
                       Amostragem=f"{run.qc['source_sfreq']:.2f} → {run.raw.info['sfreq']:.2f} Hz; decimação {run.qc['decimation']} (antialias causal antes de selecionar pontos)",
                       Filtros=f"Ephys FIR {cfg['l_freq']}–{cfg['h_freq']} Hz; notch {cfg['notch']}; classificação Butterworth causal ordem 4",
@@ -370,7 +406,7 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
                       Baseline_ERD=cfg['erd_baseline_mode'] + (' · ATTENTION até STIMULUS, margem 100 ms' if cfg['erd_baseline_mode']=='attention' else ' · PAUSA anterior auditada'), Ativo=str(cfg['active']),
                       Canais_transferência=str(run.qc.get('transfer_channels','mesmos canais do registro')),
                       Rejeição=f"pico a pico > {cfg['reject_uv']} µV / flat < {cfg['flat_uv']} µV")
-    report.add_html(pd.DataFrame(processing.items(),columns=['Processamento','Valor']).to_html(index=False), '⚙️ Processamento')
+    report.add_html(pd.DataFrame(processing.items(),columns=['Processamento','Valor']).to_html(index=False), 'Processamento', collapsible=True)
     def quality_stage(directory):
         report = Report("")
         quality,qfig=quality_checks(run,audit,cfg)
@@ -379,9 +415,11 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
         report.add_html(f"<p>Alertas de variação relativa: {html.escape(', '.join(flagged) or 'nenhum')}. "
                         f"Motivos de rejeição: {html.escape(str(audit.loc[~audit.accepted,'drop_reason'].value_counts().to_dict()))}. "
                         'Não há exclusão automática de canais.</p>', '✅ Qualidade e alertas')
-        report.add_html(quality[['channel','robust_amplitude_uv','robust_deviation','line_noise_percent','rejected_epochs','flag']].round(2).to_html(index=False,na_rep='não mensurável')+'<p>Amplitude robusta = IQR × 0,7413 (µV), desvio relativo em unidades IQR × 0,7413 entre canais; |desvio| > 5 é sinal de revisão inspirado em PREP, não diagnóstico. Quase constante: pico a pico de aquisição abaixo de flat_uv configurado. Rede: Welch 4 s; % da potência 1–min(100, Nyquist) Hz; indisponível sem suporte para ambas as bandas ±1 Hz de 50/60 Hz. Diferenças fisiológicas e referência influenciam amplitudes; alertas nunca excluem canais.</p>','Qualidade · indicadores descritivos')
+        report.add_html(quality[['channel','robust_amplitude_uv','robust_deviation','line_noise_percent','rejected_epochs','flag']].round(2).to_html(index=False,na_rep='não mensurável')+'<p>Amplitude robusta = IQR × 0,7413 (µV), desvio relativo em unidades IQR × 0,7413 entre canais; |desvio| > 5 é sinal de revisão inspirado em PREP, não diagnóstico. Quase constante: pico a pico de aquisição abaixo de flat_uv configurado. Rede: Welch 4 s; % da potência 1–min(100, Nyquist) Hz; indisponível sem suporte para ambas as bandas ±1 Hz de 50/60 Hz. Diferenças fisiológicas e referência influenciam amplitudes; alertas nunca excluem canais.</p>','Indicadores por canal', collapsible=True)
+        start = len(report.items)
         save_figure(qfig,directory,'sanity_checks',cfg,report)
         save_figure(stacked_snapshot(run),directory,'raw_antes_depois',cfg,report)
+        report.group_since(start, "Sinal e qualidade")
         return flagged, report.items
 
     quality_key = cache.key("quality", [epochs_key, cfg["flat_uv"], cfg["dpi"]],
@@ -411,6 +449,7 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
         report = Report("")
         for name, fig in spectral_figures(epochs, cfg):
             save_figure(fig, directory, name, cfg, report)
+        report.group_since(0, "Potência e espectrograma")
         return report.items
 
     def erd_stage(directory):
@@ -423,12 +462,14 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
             report.add_html(f"<p>{len(power)}/{len(epochs)} trials com baseline utilizável; {warnings_count} "
                             "com potência de referência baixa. Os valores observados constam no CSV.</p>",
                             "ERD/ERS · qualidade da baseline")
+            start = len(report.items)
             save_figure(epoch_panels(power,cfg,power=True),directory,'erd_central',cfg,report)
             for name,fig in tfr_figures(power,cfg):
                 if name=='topografias_mu_beta':
                     save_figure(fig,directory,name,cfg,report)
                 else:
                     plt.close(fig)
+            report.group_since(start, "ERD/ERS e topografias")
         else:
             report.add_html('<p>Sem baseline utilizável após auditoria temporal e de artefatos. baseline_audit.csv registra o motivo por trial.</p>','ERD/ERS · indisponível')
         return report.items, power is not None
@@ -449,22 +490,37 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
 
     def add_ephys(stage, keys, fields, work, extra_deps=()):
         key = cache.key(stage, [keys, config_part(cfg, fields)],
-                        ["analyze.py", "analysis_views.py", "reporting.py"], (*FIGURE_DEPS, *extra_deps))
+                        ["analyze.py", "analysis_views.py", "reporting.py", "resting.py"], (*FIGURE_DEPS, *extra_deps))
         stage_keys[stage] = key
         try:
             with running_stage({"erp": "ERP", "spectra": "Espectro e espectrograma",
-                                "erd": "ERD/ERS", "pca": "PCA"}[stage]):
+                                "erd": "ERD/ERS", "pca": "PCA", "eyes": "Repouso de olhos",
+                                "open-reference": "Baseline de olhos abertos"}[stage]):
                 value = cache.get(stage, key, work, directory)
         except Exception as exc:
             (directory / f"{stage}_traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
             report.add_html(f"<p>{html.escape(str(exc))}</p>", f"{stage} · indisponível")
-            return "indisponível" if isinstance(exc, ValueError) and stage == "pca" else "erro; consultar auditoria"
-        items, ready = value if stage in {"erp", "erd"} else (value, True)
+            return str(exc) if isinstance(exc, ValueError) and stage in {"pca", "eyes", "open-reference"} else "erro; consultar auditoria"
+        items, ready = value if stage in {"erp", "erd", "eyes"} else (value, True)
         report.items.extend(items)
-        return "executada" if ready else "baseline indisponível"
+        return "executada" if ready else ("sem janelas utilizáveis" if stage == "eyes" else "baseline indisponível")
 
+    def eye_stage(directory):
+        panel = Report("")
+        spectra, audit = eye_spectra(run, cfg)
+        audit.to_csv(directory / "eyes_audit.csv", index=False)
+        panel.add_html(audit[["condição", "status", "duração observada (s)", "janelas aceitas"]].to_html(index=False),
+                       "Cobertura dos olhos")
+        if spectra:
+            save_figure(eye_spectra_figure(run, spectra, cfg), directory, "eyes_psd", cfg, panel,
+                        title="Potência por canal · olhos abertos e fechados")
+        return panel.items, bool(spectra)
+
+    eye_status = ""
     if mode in {"both", "ephys"}:
-        if accepted_count < 2:
+        if is_rest:
+            eye_status = add_ephys("eyes", [epochs_key], ("l_freq", "h_freq", "reject_uv", "flat_uv", "dpi"), eye_stage)
+        elif accepted_count < 2:
             ephys_status = spectra_status = erd_status = pca_status = "indisponível: menos de duas épocas aceitas"
         else:
             ephys_status = add_ephys("erp", [epochs_key], ("baseline", "dpi", "erp_baseline_mode"), erp_spectrum)
@@ -472,8 +528,42 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
             erd_status = add_ephys("erd", [epochs_key], EPHYS, erd_stage)
             pca_status = add_ephys("pca", [epochs_key, transfer_key, is_online], ("dpi", "seed", "active"), pca_stage,
                                    ("scikit-learn", "pyriemann"))
+        if not is_rest and accepted_count and included is not None:
+            candidates = included[
+                included.block_type.eq("repouso_olhos") & included.project.eq(project)
+                & included.subject.eq(row.subject) & included.session.eq(row.session)
+                & included.stamp.astype(str).lt(str(row.stamp))
+            ].sort_values("stamp", ascending=False)
+            if not candidates.empty:
+                def open_reference(directory):
+                    panel = Report("")
+                    scores = relative_to_open(run, epochs, eye_source, cfg)
+                    scores.to_csv(directory / "open_baseline_trials.csv", index=False)
+                    n_baseline = scores.janelas_baseline.iloc[0]
+                    panel.add_html(f"<p>Referência espectral do bloco {html.escape(str(eye_source.row.run_id))} "
+                                   f"({n_baseline} janelas de 2 s). Variação da potência na fase ativa por canal e banda.</p>",
+                                   "Baseline de olhos abertos · proveniência")
+                    save_figure(baseline_figure(scores), directory, "open_baseline", cfg, panel,
+                                title="Potência ativa em relação a olhos abertos")
+                    return panel.items
+
+                eye_status = "sem referência utilizável"
+                for _, baseline_row in candidates.iterrows():
+                    try:
+                        with running_stage("Leitura do repouso com olhos abertos"):
+                            eye_source, _, eye_key, _ = prepared_run(root, baseline_row, cfg, cache)
+                        if eye_source.qc["eye_intervals"].get("EYES_OPEN", {}).get("status") != "completo":
+                            continue
+                        eye_status = add_ephys("open-reference", [epochs_key, eye_key, baseline_row.run_id],
+                                               ("active", "mu", "beta", "reject_uv", "flat_uv", "dpi"), open_reference)
+                        if eye_status == "executada":
+                            break
+                    except (ValueError, OSError) as exc:
+                        eye_status = str(exc)
     classification_status = "não solicitada"
-    if mode in {"both", "classification"} and not accepted_count:
+    if is_rest:
+        classification_status = "somente qualidade do sinal"
+    elif mode in {"both", "classification"} and not accepted_count:
         classification_status = "indisponível: nenhuma época aceita"
     elif mode in {"both", "classification"}:
         metrics, failures = classify_block(
@@ -494,12 +584,15 @@ def analyze_run(root, row, cfg, directory, mode="both", detailed=False, protocol
         dict(análise="Classificação", resultado=f"{sum(m['status'] == 'ok' for m in metrics)}/{len(metrics)} disponíveis"
              if metrics else classification_status),
     ]
-    report.items.insert(2,('Resumo · análises e disponibilidade',pd.DataFrame(status).to_html(index=False),True))
+    if eye_status:
+        status.append(dict(análise="Olhos abertos e fechados" if is_rest else "Baseline de olhos abertos",
+                           resultado=eye_status))
+    report.add_html(pd.DataFrame(status).to_html(index=False), "Disponibilidade das análises", collapsible=True)
     report.add_html('<p>Auditoria: parameters_qc.json, trials.csv, epoch_audit.csv, channel_quality.csv, baseline_audit.csv; *_fixed_cv.csv preserva cada fold e parametrização. Decisões e valores extremos não são removidos dos arquivos.</p>','Auditoria · arquivos')
     provenance['classification']=metrics
     (directory/'parameters_qc.json').write_text(json.dumps(provenance,indent=2,ensure_ascii=False))
     report.save(directory/'report.html')
-    check=Report(f'Check individual · {row.run_id}')
+    check=Report(f'Qualidade · {title}', navigation=navigation)
     check.items=basic_items
     check.add_html(pd.DataFrame(status).to_html(index=False),'Análises e disponibilidade')
     check.save(directory/'check.html')
@@ -551,7 +644,19 @@ def diagnose_run(root, row, cfg, protocols=None):
         except Exception as exc:
             add("preprocessing", "error", f"{type(exc).__name__}: {exc}", "Conferir timestamps, unidades, canais e configuração; detalhes no traceback.")
             result["traceback"] = traceback.format_exc()
-    if run is not None:
+    if run is not None and (row.block_type == "repouso_olhos" or (run.trials.empty and run.qc["eye_intervals"])):
+        try:
+            spectra, audit = eye_spectra(run, cfg)
+            result["eyes_audit"] = audit.astype(object).where(audit.notna(), None).to_dict("records")
+            for condition in result["eyes_audit"]:
+                ok = condition["status"] == "completo" and condition["janelas aceitas"] > 0
+                add("eyes", "ok" if ok else "warning",
+                    f'{condition["condição"]}: {condition["status"]}; {condition["janelas aceitas"]} janelas aceitas.')
+        except ValueError as exc:
+            add("eyes", "warning", str(exc))
+    elif run is not None and not run.trials.valid.any():
+        add("epochs", "warning", "Nenhuma tentativa válida no intervalo disponível; checagem de sinal preservada.")
+    elif run is not None:
         try:
             _, epochs, audit          = make_epochs(run, cfg)
             result["epoch_audit"]     = audit.to_dict("records")

@@ -66,16 +66,31 @@ def erp_baseline(data_uv, times, sfreq, trial, cfg):
                       duration_s=duration, valid=not reason, mode=mode, reason=reason)
 
 
+def _trial_mean_sd(values):
+    """Descriptive sample SD between finite trials at each point."""
+    finite = np.isfinite(values)
+    count = finite.sum(axis=0)
+    mean = np.divide(np.where(finite, values, 0).sum(axis=0), count,
+                     out=np.full(count.shape, np.nan), where=count > 0)
+    squared = np.where(finite, (values - mean) ** 2, 0).sum(axis=0)
+    sd = np.sqrt(np.divide(squared, count - 1, out=np.full(count.shape, np.nan), where=count > 1))
+    return mean, sd
+
+
 def epoch_panels(epochs, cfg, power=False):
-    """Class columns; stacked channel means and separate trial heatmaps, no trace pile-up."""
+    """Class columns with descriptive trial dispersion on a common scale."""
     classes = list(epochs.event_id)
-    picks = [i for i, c in enumerate(epochs.ch_names) if c in {'C3','Cz','C4'}] if power else list(mne.pick_types(epochs.info,eeg=True,exclude='bads'))
-    if not picks:
-        picks = list(range(min(3, len(epochs.ch_names))))
-    bands = ['mu','beta'] if power else [None]
-    fig, axes = plt.subplots(len(bands) * (1 if power else 2), len(classes), figsize=(max(9, 6 * len(classes)), (4 if power else 7) * len(bands)), squeeze=False, layout='constrained')
-    for bi, band in enumerate(bands):
-        matrices = []
+    central = [i for i, channel in enumerate(epochs.ch_names) if channel in {"C3", "Cz", "C4"}
+               and channel not in epochs.info["bads"]]
+    all_picks = list(mne.pick_types(epochs.info, eeg=True, exclude="bads"))
+    picks = (central or all_picks[:3]) if power else all_picks
+    bands = ["mu", "beta"] if power else [None]
+    n_rows = len(bands) if power else 2
+    mean_height = 3.2 if power else max(3.2, .19 * len(picks))
+    fig, axes = plt.subplots(n_rows, len(classes), figsize=(max(8, 4.5 * len(classes)), mean_height + 3.2),
+                             height_ratios=[mean_height, 3.2], squeeze=False, layout="constrained")
+    for band_index, band in enumerate(bands):
+        matrices, trial_ids = [], []
         for cls in classes:
             part = epochs[cls]
             if power:
@@ -90,27 +105,40 @@ def epoch_panels(epochs, cfg, power=False):
                     else:
                         data[i] = np.nan
             matrices.append(data)
-        limit = robust_limit([np.nanmean(m,axis=0) for m in matrices], 100 if power else 99)
-        trial_limit = robust_limit(np.concatenate([m[:, 0].ravel() for m in matrices]),99)
-        offsets = np.arange(len(picks))[::-1] * limit * 2.5
-        for ci, (cls, data) in enumerate(zip(classes, matrices)):
-            ax = axes[bi if power else bi * 2, ci]
-            heat = None if power else axes[bi * 2 + 1, ci]
-            for j,ch in enumerate(picks):
-                mean = np.nanmean(data[:, j],axis=0)
-                ax.axhline(offsets[j], color='.65', lw=.7, ls=':')
-                ax.plot(epochs.times, np.where(np.abs(mean)<=limit,mean,np.nan) + offsets[j], color=COLORS[cls], lw=1.8)
-            unit = '%' if power else 'µV'
-            ax.set(yticks=offsets,yticklabels=[epochs.ch_names[i] for i in picks], ylim=(-limit, offsets[0]+limit),
-                   title=f'{cls} · {band or "ERP"} · média · escala comum ±{limit:.1f} {unit}',xlabel='ATTEMPT (s)')
-            ax.axvline(0,color='.5',ls=':')
-            if heat is not None:
-                im=heat.imshow(data[:,0], origin='lower',aspect='auto',cmap='RdBu_r',vmin=-trial_limit,vmax=trial_limit,
-                             extent=[epochs.times[0],epochs.times[-1],-.5,len(data)-.5])
-                heat.set(title=f'Trials individuais · {epochs.ch_names[picks[0]]} · n={len(data)}',xlabel='ATTEMPT (s)',ylabel='Trial (ID original)')
-                heat.set_yticks(np.arange(len(data)),epochs[cls].metadata.trial.astype(str))
-                fig.colorbar(im,ax=heat,label=unit)
-    fig.suptitle(f'ERD/ERS · zero em cada offset · escala comum · baseline {cfg["erd_baseline_mode"]}' if power else f'ERP · classes separadas; canais em offset; escala comum P99 · baseline {cfg.get("erp_baseline_mode","attention")}')
+            trial_ids.append(part.metadata.trial.astype(str))
+        summaries = [_trial_mean_sd(data) for data in matrices]
+        extents = [np.abs(mean) + np.nan_to_num(sd) for mean, sd in summaries]
+        limit = robust_limit(extents, 100)
+        trial_limit = robust_limit(np.concatenate([data[:, 0].ravel() for data in matrices]), 99)
+        offsets = np.arange(len(picks))[::-1] * limit * 2.15
+        unit = "%" if power else "µV"
+        channels = [epochs.ch_names[i] for i in picks]
+        for col, (cls, data, (means, deviations)) in enumerate(zip(classes, matrices, summaries)):
+            ax = axes[band_index, col]
+            valid = np.isfinite(data).any(axis=(1, 2))
+            for mean, sd, offset in zip(means, deviations, offsets):
+                ax.axhline(offset, color=".7", lw=.65, ls=":")
+                ax.fill_between(epochs.times, mean - sd + offset, mean + sd + offset,
+                                where=np.isfinite(sd), color=COLORS[cls], alpha=.22, linewidth=0)
+                ax.plot(epochs.times, mean + offset, color=COLORS[cls], lw=1.5)
+            ax.axvline(0, color=".5", ls=":")
+            ax.set(yticks=offsets, yticklabels=channels, ylim=(-limit, offsets[0] + limit),
+                   title=f"{cls} · {band or 'ERP'} · n={int(valid.sum())}", xlabel="ATTEMPT (s)")
+            if col == 0:
+                ax.set_ylabel(f"Offset por canal · {unit}")
+            if not power:
+                heat = axes[1, col]
+                im = heat.imshow(data[:, 0], origin="lower", aspect="auto", cmap="RdBu_r",
+                                 vmin=-trial_limit, vmax=trial_limit,
+                                 extent=[epochs.times[0], epochs.times[-1], -.5, len(data) - .5])
+                heat.set(title=f"Trials individuais · {channels[0]}", xlabel="ATTEMPT (s)", ylabel="Trial")
+                tick_rows = np.unique(np.linspace(0, len(data) - 1, min(len(data), 12), dtype=int))
+                heat.set_yticks(tick_rows, trial_ids[col].iloc[tick_rows])
+                fig.colorbar(im, ax=heat, label=unit)
+    mode = cfg["erd_baseline_mode"] if power else cfg.get("erp_baseline_mode", "attention")
+    title = "ERD/ERS" if power else "ERP"
+    fig.suptitle(f"{title} · média ± 1 DP entre trials · referência {mode} · escala comum ±{limit:.1f} {unit}"
+                 if len(bands) == 1 else f"{title} · média ± 1 DP entre trials · referência {mode} · escala comum por banda")
     return fig
 
 
@@ -197,33 +225,63 @@ def trial_dispersion(part):
 
 
 def spectral_figures(epochs, cfg):
-    """Welch PSD and event-aligned STFT density; average linear power first."""
-    picks = [c for c in ['C3','Cz','C4'] if c in epochs.ch_names and c not in epochs.info['bads']]
+    """Mean linear PSD with IQR and companion dispersion time-frequency panels."""
+    picks = [c for c in ["C3", "Cz", "C4"] if c in epochs.ch_names and c not in epochs.info["bads"]]
     if not picks:
-        picks = [epochs.ch_names[i] for i in mne.pick_types(epochs.info,eeg=True,exclude='bads')[:3]]
+        picks = [epochs.ch_names[i] for i in mne.pick_types(epochs.info, eeg=True, exclude="bads")[:3]]
     classes = list(epochs.event_id)
-    sfreq = epochs.info['sfreq']
+    sfreq = epochs.info["sfreq"]
     size = min(len(epochs.times), round(sfreq))
-    psdfig, pa = plt.subplots(len(picks),len(classes),squeeze=False,figsize=(5*len(classes),3*len(picks)),layout='constrained')
-    tffig, ta = plt.subplots(len(picks),len(classes),squeeze=False,figsize=(5*len(classes),3*len(picks)),layout='constrained')
-    densities=[]
+    psdfig, pa = plt.subplots(len(picks), len(classes), squeeze=False,
+                             figsize=(4 * len(classes) + 1, 2.4 * len(picks)), layout="constrained")
+    tffig, ta = plt.subplots(2 * len(picks), len(classes), squeeze=False,
+                             figsize=(4 * len(classes) + 1, 2 * len(picks) * 2), layout="constrained")
+    densities = []
+    floor = np.finfo(float).tiny
     for ci, cls in enumerate(classes):
-        data=epochs[cls].get_data(picks=picks)*1e6
-        f, density=welch(data,fs=sfreq,window='hann',nperseg=size,noverlap=size//2,scaling='density',axis=-1)
-        ft, t, tf=spectrogram(data,fs=sfreq,window='hann',nperseg=size,noverlap=3*size//4,scaling='density',mode='psd',axis=-1)
-        mask=(ft>=cfg['l_freq'])&(ft<=cfg['h_freq'])
-        db=10*np.log10(np.maximum(tf.mean(axis=0)[:,mask],np.finfo(float).tiny))
-        densities.append((ft[mask],t+epochs.times[0],db))
-        for pi,ch in enumerate(picks):
-            pa[pi,ci].semilogy(f,density.mean(axis=0)[pi],color=COLORS[cls])
-            pa[pi,ci].set(xlim=(cfg['l_freq'],cfg['h_freq']),xlabel='Hz',ylabel='µV²/Hz',title=f'{ch} · {cls}')
-    low,high=np.quantile(np.concatenate([x[2].ravel() for x in densities]),[.01,.99])
-    for ci,(f,t,db) in enumerate(densities):
-        for pi,ch in enumerate(picks):
-            im=ta[pi,ci].pcolormesh(t,f,db[pi],shading='auto',vmin=low,vmax=high,cmap='viridis')
-            ta[pi,ci].axvline(0,color='white',ls=':')
-            ta[pi,ci].set(xlabel='ATTEMPT (s)',ylabel='Hz',title=f'{ch} · {classes[ci]}')
-    tffig.colorbar(im,ax=ta.ravel().tolist(),label='dB re 1 µV²/Hz · média linear antes de log10')
-    psdfig.suptitle('PSD absoluta · Welch · Hann 1 s, sobreposição 50% · média de épocas')
-    tffig.suptitle('Espectrograma absoluto · Hann 1 s, sobreposição 75% · alinhado a ATTEMPT')
-    return [('psd_welch',psdfig),('espectrograma',tffig)]
+        data = epochs[cls].get_data(picks=picks) * 1e6
+        f, density = welch(data, fs=sfreq, window="hann", nperseg=size, noverlap=size // 2, scaling="density", axis=-1)
+        ft, t, tf = spectrogram(data, fs=sfreq, window="hann", nperseg=size, noverlap=3 * size // 4,
+                                scaling="density", mode="psd", axis=-1)
+        mask = (ft >= cfg["l_freq"]) & (ft <= cfg["h_freq"])
+        db = 10 * np.log10(np.maximum(tf.mean(axis=0)[:, mask], floor))
+        iqr = None
+        if len(data) > 1:
+            db_trials = 10 * np.log10(np.maximum(tf[:, :, mask], floor))
+            q25, q75 = np.quantile(db_trials, [.25, .75], axis=0)
+            iqr = q75 - q25
+        densities.append((ft[mask], t + epochs.times[0], db, iqr, len(data)))
+        mean_density = density.mean(axis=0)
+        quartiles = np.quantile(density, [.25, .75], axis=0) if len(data) > 1 else None
+        for pi, ch in enumerate(picks):
+            ax = pa[pi, ci]
+            ax.semilogy(f, mean_density[pi], color=COLORS[cls])
+            if quartiles is not None:
+                ax.fill_between(f, np.maximum(quartiles[0, pi], floor),
+                                np.maximum(quartiles[1, pi], floor), color=COLORS[cls], alpha=.23)
+            ax.set(xlim=(cfg["l_freq"], cfg["h_freq"]), xlabel="Hz", ylabel="µV²/Hz",
+                   title=f"{ch} · {cls} · n={len(data)}")
+    low, high = np.quantile(np.concatenate([item[2].ravel() for item in densities]), [.01, .99])
+    grouped_spread = [item[3].ravel() for item in densities if item[3] is not None]
+    spread_high = float(np.quantile(np.concatenate(grouped_spread), .99)) if grouped_spread else 1.0
+    mean_plot = spread_plot = None
+    for ci, (frequency, t, db, iqr, count) in enumerate(densities):
+        for pi, ch in enumerate(picks):
+            ax, spread = ta[2 * pi, ci], ta[2 * pi + 1, ci]
+            mean_plot = ax.pcolormesh(t, frequency, db[pi], shading="auto", vmin=low, vmax=high, cmap="viridis")
+            if iqr is not None:
+                spread_plot = spread.pcolormesh(t, frequency, iqr[pi], shading="auto", vmin=0,
+                                                vmax=max(spread_high, 1e-8), cmap="magma")
+            else:
+                spread.text(.5, .5, "IQR indisponível · n=1", transform=spread.transAxes, ha="center")
+            ax.set(title=f"{ch} · {classes[ci]} · média · n={count}", ylabel="Hz")
+            spread.set(title=f"{ch} · {classes[ci]} · IQR", xlabel="ATTEMPT (s)", ylabel="Hz",
+                       xlim=ax.get_xlim(), ylim=ax.get_ylim())
+            for panel in (ax, spread):
+                panel.axvline(0, color=".85", ls=":", lw=.8)
+    tffig.colorbar(mean_plot, ax=ta[::2].ravel().tolist(), label="Média · dB re 1 µV²/Hz")
+    if spread_plot is not None:
+        tffig.colorbar(spread_plot, ax=ta[1::2].ravel().tolist(), label="Q75 − Q25 · dB")
+    psdfig.suptitle("PSD · Welch, Hann 1 s · média e Q25–Q75 entre trials")
+    tffig.suptitle("Espectrograma · Hann 1 s · média linear em dB e IQR entre trials")
+    return [("psd_welch", psdfig), ("espectrograma", tffig)]

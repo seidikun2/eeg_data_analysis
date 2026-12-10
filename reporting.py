@@ -18,74 +18,177 @@ from plotly.subplots import make_subplots
 from eeg import COLORS
 
 
+def report_filename(project, subject, session=None):
+    identity = f"{project}_{subject}" if session is None else f"{project}_{subject}_{session}"
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", identity)
+    return f"{'subject' if session is None else 'session'}_{safe}.html"
+
+
+def report_navigation(project=None, subject=None, session=None, *, block=False, group=False):
+    """Use paths relative to the generated page so the whole catalog works offline."""
+    prefix = "../" if block else ""
+    links = [("Catálogo", prefix + "index.html"), ("Grupo", prefix + "group.html")]
+    if subject is not None:
+        links.append((f"Sujeito {subject}", prefix + report_filename(project, subject)))
+    if session is not None:
+        links.append((f"Sessão {session}", prefix + report_filename(project, subject, session)))
+    if block:
+        links.append(("Bloco", None))
+    else:
+        active = len(links) - 1 if group or subject is not None else 0
+        links[active] = (links[active][0], None)
+    return links
+
+
+REPORT_STYLE = """
+:root{color-scheme:light;--text:#142639;--muted:#46596b;--stroke:#dbe4ea;--accent:#075e74;--page:#eff4f7}
+*{box-sizing:border-box}
+body{font:15px/1.5 system-ui,sans-serif;color:var(--text);background:var(--page);margin:0}
+main{max-width:1330px;margin:auto;padding:20px 24px 48px}
+header{background:#122c41;color:#fff;padding:22px 24px;border-radius:12px;margin:0 0 16px}
+h1{font-size:clamp(23px,3vw,34px);line-height:1.13;margin:0 0 12px;overflow-wrap:anywhere}
+nav{display:flex;flex-wrap:wrap;gap:7px}
+nav a,nav span{border:1px solid #6b8190;border-radius:6px;padding:3px 9px;color:#eef8fc;text-decoration:none}
+nav a:hover,nav a:focus-visible{background:#25475c}
+nav [aria-current]{background:#e5f3f5;border-color:#e5f3f5;color:#163d50;font-weight:650}
+a{color:var(--accent);text-underline-offset:2px}
+section{background:white;border:1px solid var(--stroke);border-radius:8px;margin:12px 0}
+h2{font-size:1.07rem;line-height:1.35;margin:0;padding:12px 15px 3px}
+h3{font-size:.96rem;line-height:1.3;margin:0 0 6px}
+.content{padding:8px 15px 13px;overflow-x:auto}
+.content>p:first-child{margin-top:0}.content>p:last-child{margin-bottom:0}
+table{width:100%;border-collapse:collapse;font-size:.88rem}
+th,td{padding:5px 8px;line-height:1.33;border-bottom:1px solid var(--stroke);text-align:left;vertical-align:top}
+th{font-weight:650;color:#284457;background:#f1f6f9}
+td{overflow-wrap:anywhere}tr:last-child td{border-bottom:0}
+tbody tr:hover{background:#f6fafb}
+summary{cursor:pointer;color:var(--accent);font-weight:620;padding:4px 0}
+section>details{padding:10px 15px}section>details>.content{padding:8px 0 4px}
+pre{white-space:pre-wrap;font-size:12px}
+img{max-width:100%;height:auto}.enlarge{display:block;border:0;background:white;cursor:zoom-in;width:100%;padding:0}
+.viewer{position:fixed;inset:0;background:#18202cfa;z-index:9999;display:none}
+.toolbar{height:52px;display:flex;gap:10px;align-items:center;padding:0 16px;color:white}
+.toolbar button{padding:7px 10px;cursor:pointer}
+.viewport{height:calc(100% - 52px);overflow:auto;cursor:grab}.viewport img{max-width:none;display:block}
+.pipeline-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:12px}
+.pipeline-grid>div{min-width:0;border:1px solid var(--stroke);border-radius:6px;padding:9px}
+.pipeline-grid .wide{grid-column:1/-1}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:10px}
+.card{padding:12px 14px;background:#edf5f8;border-radius:6px;color:#284457}
+.card strong{display:block;font-size:25px;line-height:1.2;color:var(--text)}
+.record-table td:nth-child(1){min-width:6em}
+@media(max-width:600px){main{padding:10px 12px 32px}header{padding:16px}th,td{padding:5px 6px}}
+"""
+
+
 class Report:
-    def __init__(self, title, **kwargs):
+    def __init__(self, title, *, navigation=()):
         self.title = title
+        self.navigation = navigation
         self.items = []
 
-    def add_html(self, content, title, **kwargs):
-        self.items.append((title, content, title.startswith("Resumo")))
+    def add_html(self, content, title, *, collapsible=False):
+        self.items.append((title, content, "fold" if collapsible else False))
 
     def add_figure(self, fig, title, **kwargs):
         stream = BytesIO()
-        fig.savefig(stream, format="png", dpi=150, bbox_inches="tight")
+        fig.savefig(stream, format="png", dpi=135, bbox_inches="tight")
         compressed = BytesIO()
-        Image.open(stream).convert("RGB").save(compressed, format="WEBP", quality=95)
+        preview = Image.open(stream).convert("RGB")
+        preview.thumbnail((2200, 2400), Image.Resampling.LANCZOS)
+        preview.save(compressed, format="WEBP", quality=88)
         data = base64.b64encode(compressed.getvalue()).decode()
-        self.items.append((title, f'<button class="enlarge" aria-label="Ampliar {html.escape(title, quote=True)}"><img loading="lazy" src="data:image/webp;base64,{data}" alt="{html.escape(title, quote=True)}"></button>', False))
+        alt = html.escape(title, quote=True)
+        self.items.append((title, f'<button type="button" class="enlarge" aria-label="Ampliar {alt}">'
+                           f'<img loading="lazy" src="data:image/webp;base64,{data}" alt="{alt}"></button>', False))
 
     def add_plotly(self, fig, title):
-        fig.update_layout(template="plotly_white", font=dict(size=16), margin=dict(l=65, r=30, t=60, b=55))
+        fig.update_layout(template="plotly_white", font=dict(size=14), margin=dict(l=60, r=20, t=55, b=55))
         self.items.append((title, fig.to_html(full_html=False, include_plotlyjs=False,
                           config=dict(scrollZoom=True, displaylogo=False, responsive=True)), True))
 
+    def group_since(self, start, title, *, collapsible=False, wide=()):
+        """Gather related figures in a responsive composite panel."""
+        items = self.items[start:]
+        if not items:
+            return
+        del self.items[start:]
+        cells = []
+        for name, content, state in items:
+            full = state is True or any(term in name.casefold() for term in wide)
+            subheading = f"<h3>{html.escape(name)}</h3>"
+            if state == "fold":
+                subheading = f"<details><summary>{html.escape(name)}</summary>{content}</details>"
+                content = ""
+            width = ' class="wide"' if full else ""
+            cells.append(f"<div{width}>{subheading}{content}</div>")
+        self.add_html('<div class="pipeline-grid">' + "".join(cells) + "</div>", title, collapsible=collapsible)
+
     def save(self, path, **kwargs):
-        cards = [f'<section id="section-{i}"><h2>{html.escape(title)}</h2><div class="content">{content}</div></section>'
-                 for i, (title, content, opened) in enumerate(self.items)]
+        sections = []
+        for index, (title, content, state) in enumerate(self.items):
+            title = html.escape(title)
+            body = f'<div class="content">{content}</div>'
+            if state == "fold":
+                body = f"<details><summary>{title}</summary>{body}</details>"
+            else:
+                body = f"<h2>{title}</h2>{body}"
+            sections.append(f'<section id="section-{index}">{body}</section>')
         plotly = "<script>" + get_plotlyjs() + "</script>" if any("plotly-graph-div" in item[1] for item in self.items) else ""
-        page  = '''<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{font:18px system-ui;color:#20252b;background:#f2f4f7;margin:0}main{max-width:1280px;margin:auto;padding:24px}h1{font-size:24px}section{background:white;border:1px solid #d6dbe1;border-radius:8px;margin:12px 0}h2{padding:12px 16px;font-size:20px;margin:0}.content{padding:6px 16px 14px;overflow:auto}table{border-collapse:collapse;font-size:16px}th,td{padding:4px 8px;line-height:1.3;max-width:28em;overflow-wrap:break-word;border-bottom:1px solid #ddd;text-align:left}th{white-space:nowrap}pre{white-space:pre-wrap;font-size:12px}img{max-width:100%;height:auto}.enlarge{border:0;background:white;cursor:zoom-in;width:100%}.hint{color:#505b66}.viewer{position:fixed;inset:0;background:#18202cfa;z-index:9999;display:none}.toolbar{height:52px;display:flex;gap:16px;align-items:center;padding:0 20px;color:white}.toolbar button{padding:8px 16px;cursor:pointer}.viewport{height:calc(100% - 52px);overflow:auto;cursor:grab}.viewport img{max-width:none;display:block}.pipeline-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,480px),1fr));gap:20px}.pipeline-grid .wide{grid-column:1/-1}.cards{display:flex;gap:20px;flex-wrap:wrap}.card{padding:16px;background:#f4f6f8;border-radius:6px;min-width:130px}.card strong{display:block;font-size:25px}</style>
-<title>''' + html.escape(self.title) + '</title>' + plotly + '''<main><h1>''' + html.escape(self.title) + '''</h1>
-<p class="hint">Gráficos interativos: arraste para selecionar zoom; duplo clique restaura; legenda oculta/mostra traços. Figuras: clique para ampliar, use a roda para zoom e arraste para navegar. Seções visíveis; detalhes extensos nos arquivos CSV/JSON de auditoria.</p>''' + "".join(cards) + '''</main>
+        nav = []
+        for label, href in self.navigation:
+            label = html.escape(label)
+            if href is None:
+                nav.append(f'<span aria-current="page">{label}</span>')
+            else:
+                nav.append(f'<a href="{html.escape(href, quote=True)}">{label}</a>')
+        navigation = '<nav aria-label="Níveis da análise">' + "".join(nav) + "</nav>" if nav else ""
+        title = html.escape(self.title)
+        page = f"""<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title><style>{REPORT_STYLE}</style>{plotly}
+<main><header><h1>{title}</h1>{navigation}</header>{''.join(sections)}</main>
+"""
+        page += """
 <div class="viewer" role="dialog" aria-label="Figura ampliada"><div class="toolbar"><button id="close">Fechar (Esc)</button><button id="fit">Ajustar à tela</button><button id="plus">+</button><button id="minus">−</button><span id="zoom"></span></div><div class="viewport"><img alt="Figura ampliada"></div></div>
-<script>const viewer=document.querySelector('.viewer'),vp=document.querySelector('.viewport'),pic=vp.querySelector('img');let scale=1,drag=null;
+<script>const viewer=document.querySelector('.viewer'),vp=document.querySelector('.viewport'),pic=vp.querySelector('img');let scale=1,drag=null,trigger=null;
 function resize(){pic.style.width=(pic.naturalWidth*scale)+'px';document.querySelector('#zoom').textContent=Math.round(scale*100)+'%'}
 function fit(){scale=Math.min(vp.clientWidth/pic.naturalWidth,vp.clientHeight/pic.naturalHeight);resize()}
-document.querySelectorAll('.enlarge').forEach(b=>b.onclick=()=>{viewer.style.display='block';pic.onload=fit;pic.src=b.querySelector('img').src;document.querySelector('#close').focus()});
-function close(){viewer.style.display='none'}document.querySelector('#close').onclick=close;document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});document.querySelector('#fit').onclick=fit;document.querySelector('#plus').onclick=()=>{scale=Math.min(6,scale*1.3);resize()};document.querySelector('#minus').onclick=()=>{scale=Math.max(.1,scale/1.3);resize()};
+document.querySelectorAll('.enlarge').forEach(b=>b.onclick=()=>{trigger=b;viewer.style.display='block';pic.onload=fit;pic.alt=b.querySelector('img').alt;pic.src=b.querySelector('img').src;document.querySelector('#close').focus()});
+function close(){if(viewer.style.display!=='block')return;viewer.style.display='none';trigger?.focus()}document.querySelector('#close').onclick=close;document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});document.querySelector('#fit').onclick=fit;document.querySelector('#plus').onclick=()=>{scale=Math.min(6,scale*1.3);resize()};document.querySelector('#minus').onclick=()=>{scale=Math.max(.1,scale/1.3);resize()};
 vp.addEventListener('wheel',e=>{e.preventDefault();let x=(vp.scrollLeft+e.clientX)/scale,y=(vp.scrollTop+e.clientY-52)/scale;scale=Math.max(.1,Math.min(6,scale*Math.exp(-e.deltaY*.001)));resize();vp.scrollLeft=x*scale-e.clientX;vp.scrollTop=y*scale-e.clientY+52},{passive:false});
 vp.onpointerdown=e=>{drag=[e.clientX,e.clientY,vp.scrollLeft,vp.scrollTop];vp.setPointerCapture(e.pointerId);e.preventDefault()};vp.onpointermove=e=>{if(drag){vp.scrollLeft=drag[2]+drag[0]-e.clientX;vp.scrollTop=drag[3]+drag[1]-e.clientY}};vp.onpointerup=()=>drag=null;
-document.querySelectorAll('details').forEach(d=>d.addEventListener('toggle',()=>{if(d.open)d.querySelectorAll('.plotly-graph-div').forEach(g=>Plotly.Plots.resize(g))}));</script></html>'''
+document.querySelectorAll('details').forEach(d=>d.addEventListener('toggle',()=>{if(d.open)d.querySelectorAll('.plotly-graph-div').forEach(g=>Plotly.Plots.resize(g))}));</script></html>"""
         Path(path).write_text(page, encoding="utf-8")
 
 
 def metric_table(frame):
     if frame.empty:
-        return '<p>Sem resultados disponíveis.</p>'
-    frame=frame.drop(columns=['params','traceback','error','deployment_params','candidate_id'],errors='ignore')
-    if 'balanced_accuracy' not in frame:
-        return frame.to_html(index=False,escape=True)
-    def cell(value):
-        if pd.isna(value):
-            return ''
-        score=float(value)
-        # Text always carries the value; colour is redundant support.
-        return f'background-color:rgba(0,114,178,{.08+.40*max(0,min(1,score)):.2f});font-weight:700'
-    return frame.style.map(cell,subset=['balanced_accuracy']).format(precision=3,na_rep='—',escape='html').hide(axis='index').to_html()
+        return "<p>Sem resultados disponíveis.</p>"
+    labels = {"run_id": "Registro", "protocol": "Protocolo", "pipeline": "Pipeline",
+              "classifier": "Classificador", "validation": "Avaliação", "rest_reference": "Repouso",
+              "balanced_accuracy": "BACC", "n_trials": "Trials", "status": "Resultado"}
+    frame = frame[[column for column in labels if column in frame]].copy()
+    if "run_id" in frame:
+        frame["run_id"] = frame.run_id.map(lambda rid: str(rid).rsplit("__", 1)[-1])
+    if "validation" in frame:
+        frame["validation"] = frame.validation.replace(VALIDATION_LABELS)
+    display = frame.rename(columns=labels)
+    return display.to_html(index=False, escape=True, na_rep="—", float_format=lambda x: f"{x:.3f}")
 
 
-def combine_sections(report,first,title):
-    items=report.items[first:]
-    report.items=report.items[:first]
+def combine_sections(report, first, title):
     def order(item):
-        name=item[0]
-        return 3 if 'timeline' in name else (2 if 'parâmetros selecionados' in name else (1 if 'CV de parâmetros' in name else 0))
-    items=sorted(items,key=order)
-    cells=[]
-    for name,content,_ in items:
-        cls='wide' if 'timeline' in name else ''
-        cells.append(f'<div class="{cls}"><h3>{html.escape(name)}</h3>{content}</div>')
-    report.add_html('<div class="pipeline-grid">'+''.join(cells)+'</div>',title)
+        name = item[0].casefold()
+        if "timeline" in name:
+            return 3
+        if "parâmetros" in name:
+            return 2
+        if "cv fixa" in name:
+            return 1
+        return 0
+    report.items[first:] = sorted(report.items[first:], key=order)
+    report.group_since(first, title, collapsible=True, wide=("timeline",))
 
 
 def overlay_plot(before, after, times, names, title):
@@ -134,22 +237,31 @@ def class_trials(values, cls):
         yield trial, sub.sort_values("time_end")
 
 
-def mean_curve(traces, cfg):
-    grid    = np.arange(cfg["epoch_tmin"], cfg["epoch_tmax"] + cfg["step"] / 2, cfg["step"])
-    aligned = [np.interp(grid, t.index, t.values, left=np.nan, right=np.nan) for t in traces]
-    table   = pd.DataFrame(aligned)
-    return grid, table.mean(axis=0).to_numpy(), table.notna().sum(axis=0).to_numpy()
+def mean_curve(traces, cfg, *, with_spread=False):
+    grid = np.arange(cfg["epoch_tmin"], cfg["epoch_tmax"] + cfg["step"] / 2, cfg["step"])
+    aligned = []
+    for trace in traces:
+        times = trace.index.to_numpy(float)
+        curve = np.interp(grid, times, trace.values, left=np.nan, right=np.nan)
+        for start, stop in zip(times[:-1], times[1:]):
+            if stop - start > 1.5 * cfg["step"]:
+                curve[(grid > start) & (grid < stop)] = np.nan
+        aligned.append(curve)
+    table = pd.DataFrame(aligned)
+    result = grid, table.mean(axis=0).to_numpy(), table.notna().sum(axis=0).to_numpy()
+    return (*result, table.std(axis=0, ddof=1).to_numpy()) if with_spread else result
 
 
 def timeline_plot(summary, timeline, cfg, trials=None):
     values = smoothed_timeline(timeline, cfg["curve_smoothing_s"])
     labels = summary["labels"]
-    fig    = make_subplots(rows=2, cols=1, subplot_titles=["Sinal completo · modelo fixo · papel indicado no título", "Épocas extraídas da timeline · ATTEMPT · média em destaque"], vertical_spacing=0.2)
+    fig    = make_subplots(rows=2, cols=1, subplot_titles=["Sinal completo · modelo fixo · papel indicado no título", "ATTEMPT · média ± 1 DP entre trials"], vertical_spacing=0.2)
     origin = values.start_abs.min()
-    ranks  = {t: i / max(1, values.trial.nunique() - 1) for i, t in enumerate(sorted(values.trial.unique()))}
+    trial_ids = set(values.trial)
+    valid_trials = trial_ids if trials is None or "valid" not in trials else set(trials.loc[trials.valid, "trial"])
     if trials is not None:
         for trial in trials.itertuples():
-            if trial.trial not in set(values.trial):
+            if trial.trial not in trial_ids:
                 continue
             fig.add_vrect(x0=trial.attempt_start - origin, x1=trial.attempt_end - origin,
                           fillcolor=COLORS.get(trial.trial_class, "#777777"), opacity=.09, line_width=1,
@@ -165,18 +277,23 @@ def timeline_plot(summary, timeline, cfg, trials=None):
                 continue
             if not continuous:
                 fig.add_trace(go.Scatter(x=sub.start_abs - origin, y=sub[f"p_{cls}"], mode="lines", name=cls,
-                                    legendgroup=cls, showlegend=bool(trial == min(ranks)), line=dict(color=COLORS[cls], width=1.3)), row=1, col=1)
+                                    legendgroup=cls, showlegend=bool(trial == min(trial_ids)), line=dict(color=COLORS[cls], width=1.3)), row=1, col=1)
+            if trial not in valid_trials:
+                continue
             condition = sub.trial_class.iloc[0]
             if (cls in {"LEFT", "RIGHT", "REST_STIM"} and condition != cls) or (cls == "MOVE" and condition not in {"LEFT", "RIGHT", "BOTH"}):
                 continue
-            fig.add_trace(go.Scatter(x=sub.time_end, y=sub[f"p_{cls}"], mode="lines", name=f"{cls} · trial {trial}",
-                                    showlegend=False, line=dict(color=COLORS[cls], width=0.8), opacity=0.08 + 0.35 * ranks[trial]), row=2, col=1)
             traces.append(pd.Series(sub[f"p_{cls}"].to_numpy(), index=sub.time_end.round(3)))
         if traces:
-            grid, mean, support = mean_curve(traces, cfg)
+            grid, mean, support, sd = mean_curve(traces, cfg, with_spread=True)
+            red, green, blue = bytes.fromhex(COLORS[cls].lstrip("#"))
+            for bound, shade in [(np.clip(mean - sd, 0, 1), None), (np.clip(mean + sd, 0, 1), "tonexty")]:
+                fig.add_trace(go.Scatter(x=grid, y=bound, mode="lines", line=dict(width=0),
+                                          legendgroup=cls, showlegend=False, hoverinfo="skip", fill=shade,
+                                          fillcolor=f"rgba({red},{green},{blue},.22)", connectgaps=False), row=2, col=1)
             fig.add_trace(go.Scatter(x=grid, y=mean, mode="lines", name=f"Média {cls}", legendgroup=cls,
-                                    line=dict(color=COLORS[cls], width=3), customdata=support,
-                                    hovertemplate="%{x:.2f} s<br>P=%{y:.3f}<br>n=%{customdata} trials<extra></extra>"), row=2, col=1)
+                                    line=dict(color=COLORS[cls], width=3), customdata=np.column_stack([support, sd]),
+                                    hovertemplate="%{x:.2f} s<br>P=%{y:.3f}<br>DP=%{customdata[1]:.3f}<br>n=%{customdata[0]:.0f} trials<extra></extra>"), row=2, col=1)
     for row in [1, 2]:
         fig.add_hline(y=summary["chance"], line_dash="dot", line_color="#666666", row=row, col=1)
         fig.update_yaxes(range=[0, 1], title_text="Probabilidade", row=row, col=1)
@@ -185,185 +302,276 @@ def timeline_plot(summary, timeline, cfg, trials=None):
     fig.add_vline(x=0, line_dash="dot", row=2, col=1)
     role=summary.get('continuous_role','out-of-fold por trial')
     role={'in_sample_IM_treino_not_validation':'IM_treino · ajustado neste bloco (não é validação)', 'online_test_prior_IM_treino':'Teste online · modelo do IM_treino anterior'}.get(role,role)
-    fig.update_layout(height=850, title=f"{summary['protocol']} · {role}<br>Média móvel causal {cfg['curve_smoothing_s']} s · não altera métricas")
+    fig.update_layout(height=700, title=f"{summary['protocol']} · {role}<br>Média móvel causal {cfg['curve_smoothing_s']} s · não altera métricas")
     return fig
 
 
+VALIDATION_LABELS = {"nested_trial_cv": "CV por bloco", "prior_calibration_proxy": "IM → online"}
+BLOCK_LABELS = {"repouso_olhos": "Olhos abertos / fechados", "EM_treino": "Execução motora",
+                "IM_treino": "Imagética motora", "online_com_feedback": "Online · com feedback",
+                "online_sem_feedback": "Online · sem feedback", "online_definir": "Online · feedback indefinido"}
+STAGE_LABELS = {"single_target": "1 perna", "two_legs": "2 pernas"}
+PROJECT_LABELS = {"Brasil": "BR", "Italia": "IT"}
+
+
+def _link(label, href, *, title=""):
+    tooltip = f' title="{html.escape(str(title), quote=True)}"' if title else ""
+    return f'<a href="{html.escape(href, quote=True)}"{tooltip}>{html.escape(str(label))}</a>'
+
+
+def _cards(values):
+    return '<div class="cards">' + "".join(
+        f'<div class="card"><strong>{html.escape(str(value))}</strong>{html.escape(title)}</div>'
+        for title, value in values
+    ) + "</div>"
+
+
+def _results_links(output, summary):
+    links = {}
+    for run_id in summary.run_id:
+        path = quote(run_id, safe="")
+        if (output / run_id / "report.html").is_file():
+            links[run_id] = (f"{path}/report.html", "")
+        elif (output / run_id / "error_traceback.txt").is_file():
+            links[run_id] = (f"{path}/error_traceback.txt", " · erro")
+    return links
+
+
+def _overview_table(rows):
+    if not rows:
+        return "<p>Sem registros nesta seleção.</p>"
+    headers = "".join(f"<th>{html.escape(column)}</th>" for column in rows[0])
+    body = "".join("<tr>" + "".join(f"<td>{value}</td>" for value in row.values()) + "</tr>" for row in rows)
+    return f'<table class="record-table"><thead><tr>{headers}</tr></thead><tbody>{body}</tbody></table>'
+
+
+def _trial_count(frame):
+    return int(pd.to_numeric(frame.accepted_epochs, errors="coerce").fillna(0).sum())
+
+
 def batch_comparison(output, results, excluded=()):
-    """Reports never pool people, sessions or repeated blocks into one observation."""
-    import matplotlib.pyplot as plt
-    output=Path(output)
-    report=Report('Relatório geral · projetos, sujeitos, sessões e repetições')
-    report.add_html('<p>Cada projeto/sujeito/sessão/registro permanece separado. EM_treino: screening; IM_treino: ajuste e CV; online: teste com calibração anterior identificada. CV de seleção não é teste independente. Folds e janelas não são réplicas independentes.</p>','Resumo · interpretação')
+    """Build an offline catalog and keep the original granular data in CSV sidecars."""
+    output = Path(output)
     columns = ["project", "subject", "session", "stamp", "order", "cycle", "repetition", "run_id",
-               "block_type", "stage", "feedback_condition", "include", "comment", "reason", "acquisition_status",
-               "interrupt_reason", "cycle_proposal", "train_run_id", "used_train_run_id", "train_proposal", "link_status",
-               "status", "total_epochs", "eligible_epochs", "accepted_epochs", "rejected_epochs",
-               "excluded_trials", "bad_channels", "quality_flags", "analyses"]
-    summary=pd.DataFrame([{k:r.get(k,'Brasil' if k=='project' else '') for k in columns} for r in results])
+               "block_type", "stage", "feedback_condition", "include", "comment", "reason",
+               "acquisition_status", "marker_status", "interrupt_reason", "cycle_proposal", "train_run_id",
+               "used_train_run_id", "train_proposal", "link_status", "status", "total_epochs",
+               "eligible_epochs", "accepted_epochs", "rejected_epochs", "excluded_trials",
+               "bad_channels", "quality_flags", "analyses"]
+    summary = pd.DataFrame([{k: r.get(k, "Brasil" if k == "project" else "") for k in columns} for r in results],
+                           columns=columns)
     if excluded:
+        from acquisition_metadata import chronological
+
         context = pd.DataFrame([{**{k: row.get(k, "") for k in columns}, "status": "Excluído pela curadoria"}
                                 for row in excluded])
-        summary = pd.concat([summary, context], ignore_index=True)
-        from acquisition_metadata import chronological
-        summary = chronological(summary)
-    display_summary=summary.copy()
-    display_summary['project']=display_summary.project.replace({'Brasil':'BR','Italia':'IT'})
-    report.add_html(record_table(display_summary, compact=True),'Resumo · épocas totais, aceitas e qualidade')
-    rows,erd,cv=[],[],[]
+        summary = chronological(pd.concat([summary, context], ignore_index=True))
+    links = _results_links(output, summary)
+    rows, erd, cv = [], [], []
     for result in results:
-        meta={k:result.get(k,'Brasil' if k=='project' else '') for k in ['project','subject','session','run_id','block_type','stage','group','channel_layout']}
-        for metric in result.get('classification',[]):
-            rows.append({**meta,**metric})
-        directory=output/result['run_id']
-        path=directory/'erd_metrics.csv'
+        meta = {k: result.get(k, "Brasil" if k == "project" else "") for k in
+                ["project", "subject", "session", "run_id", "block_type", "stage", "group", "channel_layout"]}
+        rows.extend({**meta, **metric} for metric in result.get("classification", []))
+        directory = output / result["run_id"]
+        path = directory / "erd_metrics.csv"
         if path.exists():
-            frame=pd.read_csv(path)
+            frame = pd.read_csv(path)
             if len(frame):
                 erd.append(frame.assign(**meta))
-        for path in directory.glob('*_fixed_cv.csv'):
-            part=pd.read_csv(path)
-            if len(part):
-                part['protocol']=path.stem.removesuffix('_fixed_cv').split('_',2)[-1]
-                # Derive protocol from paired JSON, rather than parsing classifier underscores.
-                sidecar=path.with_name(path.name.replace('_fixed_cv.csv','.json'))
-                if sidecar.exists():
-                    part['protocol']=json.loads(sidecar.read_text())['protocol']
-                part["validation"] = json.loads(sidecar.read_text()).get("validation", "") if sidecar.exists() else ""
-                cv.append(part.assign(**meta))
-    performance=pd.DataFrame(rows)
+        for path in directory.glob("*_fixed_cv.csv"):
+            part = pd.read_csv(path)
+            if part.empty:
+                continue
+            sidecar = path.with_name(path.name.replace("_fixed_cv.csv", ".json"))
+            metadata = json.loads(sidecar.read_text()) if sidecar.exists() else {}
+            part["protocol"] = metadata.get("protocol", path.stem.removesuffix("_fixed_cv").split("_", 2)[-1])
+            part["validation"] = metadata.get("validation", "")
+            cv.append(part.assign(**meta))
+    performance = pd.DataFrame(rows)
+    performance.to_csv(output / "comparison_runs.csv", index=False)
+    performance.to_csv(output / "comparison_subjects.csv", index=False)
+    pd.DataFrame(columns=["project", "subject", "session", "run_id", "pipeline_a", "pipeline_b", "delta_ba"]).to_csv(
+        output / "pipeline_paired_differences.csv", index=False)
     group_comparison(output, performance)
-    report.add_html('<p><a href="group.html">Abrir comparação de grupo</a></p>', 'Comparação de grupo')
-    performance.to_csv(output/'comparison_runs.csv',index=False)
-    # Retained compatibility filenames now keep each repetition, never a pooled subject mean.
-    performance.to_csv(output/'comparison_subjects.csv',index=False)
-    pd.DataFrame(columns=['project','subject','session','run_id','pipeline_a','pipeline_b','delta_ba']).to_csv(output/'pipeline_paired_differences.csv',index=False)
-    fixed=pd.concat(cv,ignore_index=True) if cv else pd.DataFrame()
-    if len(fixed):
-        fixed.to_csv(output/'fixed_parameter_cv.csv',index=False)
-    trials=pd.concat(erd,ignore_index=True) if erd else pd.DataFrame()
-    if len(trials):
-        trials.to_csv(output/'erd_subjects.csv',index=False)
-    for (project,subject),person in summary.groupby(['project','subject'],sort=False):
-        project_label={'Brasil':'BR','Italia':'IT'}.get(project,project)
-        person_report=Report(f'{project_label} · {subject} · sessões')
-        for session,session_rows in person.groupby('session',sort=False):
-            session_report=Report(f'{project_label} · {subject} · sessão {session}')
-            session_report.add_html(record_table(session_rows),'Resumo · blocos, repetições, qualidade e performance')
-            session_performance=performance[performance.run_id.isin(session_rows.run_id)] if len(performance) else pd.DataFrame()
-            if len(session_performance):
-                session_report.add_html(metric_table(session_performance.merge(session_rows[['run_id','total_epochs','accepted_epochs','bad_channels','quality_flags']],on='run_id',how='left')), 'Performance junto à qualidade por registro')
-            session_report.add_html('<p>EM_treino identifica a resposta ao movimento; IM_treino ajusta o modelo; online avalia transferência. Repetições são mantidas individualmente, inclusive falhas e perda de canais. Compare qualidade e BACC antes de atribuir mudanças ao usuário.</p>','Leitura da sessão')
-            links = []
-            for rid in session_rows.run_id:
-                if (output / rid / "report.html").is_file():
-                    links.append(f'<li><a href="{quote(rid, safe="")}/report.html">{html.escape(rid)}</a></li>')
-            if links:
-                session_report.add_html("<ul>" + "".join(links) + "</ul>", "Eletrofisiologia e classificação por registro")
-            safe=re.sub(r'[^a-zA-Z0-9_-]','_',f'{project}_{subject}_{session}')
-            session_report.save(output/f'session_{safe}.html')
-            person_report.add_html(f'<p><a href="session_{safe}.html">Abrir sessão {html.escape(session)}</a></p>'+record_table(session_rows),f'Sessão {session}')
-            report.add_html(f'<p><a href="session_{safe}.html">Relatório da sessão completo</a></p>',f'{project_label} · {subject} · {session}')
+    if erd:
+        pd.concat(erd, ignore_index=True).to_csv(output / "erd_subjects.csv", index=False)
+
+    report = Report("Catálogo de análise EEG", navigation=report_navigation())
+    report.add_html(_cards([
+        ("Sujeitos", len(summary[["project", "subject"]].drop_duplicates())),
+        ("Sessões", len(summary[["project", "subject", "session"]].drop_duplicates())),
+        ("Registros analisados", int(summary.status.eq("ok").sum())),
+        ("Épocas aceitas", _trial_count(summary)),
+    ]), "Visão geral")
+    subjects = []
+    for (project, subject), person in summary.groupby(["project", "subject"], sort=False):
+        project_label = PROJECT_LABELS.get(project, project)
+        person_name = report_filename(project, subject)
+        person_report = Report(f"{project_label} · {subject}", navigation=report_navigation(project, subject))
+        session_rows = []
+        for session, blocks in person.groupby("session", sort=False):
+            session_name = report_filename(project, subject, session)
+            session_report = Report(f"{project_label} · {subject} · sessão {session}",
+                                    navigation=report_navigation(project, subject, session))
+            session_report.add_html(record_table(blocks, compact=True, links=links), "Blocos da sessão")
+            if blocks.block_type.str.startswith("online_").any():
+                session_report.add_html(
+                    "<p>A transferência usa o modelo do bloco de imagética (IM) vinculado, "
+                    "sem ajuste nos blocos online. Quando um canal exigido pelo modelo falta, "
+                    "a transferência fica indisponível. A CV de um bloco responde a uma pergunta separada.</p>",
+                    "Treino e teste", collapsible=True,
+                )
+            if len(performance):
+                scores = performance[performance.run_id.isin(blocks.run_id)]
+                if len(scores):
+                    session_report.add_html(metric_table(scores), "Performance junto à qualidade por registro",
+                                            collapsible=True)
+            session_report.add_html(record_table(blocks), "Metadados e integridade da aquisição", collapsible=True)
+            session_report.save(output / session_name)
+            session_rows.append({"Sessão": _link(session, session_name), "Blocos": str(len(blocks)),
+                                 "Épocas aceitas": str(_trial_count(blocks))})
+        person_report.add_html(_overview_table(session_rows), "Sessões do sujeito")
         if len(performance):
-            part=performance[(performance.project==project)&(performance.subject==subject)]
-            for rid,run_metrics in part.groupby('run_id',sort=False):
-                valid=run_metrics[run_metrics.status=='ok']
-                if len(valid):
-                    protocols=list(valid.protocol.unique())
-                    fig,axes=plt.subplots(1,len(protocols),figsize=(max(8,6*len(protocols)),5),squeeze=False,layout='constrained')
-                    for ax,protocol in zip(axes[0],protocols):
-                        values=valid[valid.protocol==protocol]
-                        roles = values.get('validation', pd.Series('', index=values.index)).replace(
-                            {'nested_trial_cv': 'CV', 'prior_calibration_proxy': 'proxy'})
-                        names = values.pipeline + ' + ' + values.get('classifier', pd.Series('svm_rbf', index=values.index)) + ' · ' + roles
-                        ax.scatter(names,values.balanced_accuracy,s=65)
-                        ax.axhline(values.chance.iloc[0],color='.5',ls=':')
-                        ax.set(title=protocol,ylim=(0,1),ylabel='BACC por trial/fase')
-                        ax.tick_params(axis='x',labelrotation=20)
-                    fig.suptitle('Performance · features e classificadores')
-                    report.add_figure(fig,f'{subject} · {rid} · protocolos lado a lado');plt.close(fig)
-                report.add_html(metric_table(run_metrics.drop(columns=['project','subject','session','run_id','block_type'],errors='ignore')),f'{subject} · {rid} · performance e impedimentos')
-        if len(fixed):
-            person_cv=fixed[(fixed.project==project)&(fixed.subject==subject)]
-            for (rid,protocol,validation),part in person_cv.groupby(['run_id','protocol','validation'],sort=False):
-                valid=part[part.status=='ok'].copy()
-                if valid.empty:
-                    continue
-                for classifier,group in valid.groupby('classifier',sort=False):
-                    fig=parameter_distribution(group,protocol,classifier)
-                    report.add_figure(fig,f'{subject} · {rid} · {protocol} · {classifier} · CV de seleção ({validation})');plt.close(fig)
-        person_name = 'subject_' + re.sub(r'[^a-zA-Z0-9_-]', '_', f'{project}_{subject}') + '.html'
+            person_scores = performance.loc[performance.run_id.isin(person.run_id)]
+            _person_score_figures(person_report, person_scores)
+        person_report.add_html(record_table(person, compact=True, links=links),
+                               "Todos os blocos deste sujeito", collapsible=True)
         person_report.save(output / person_name)
-        report.add_html(f'<p><a href="{person_name}">Abrir relatório do sujeito</a></p>', f'{project_label} · {subject}')
-    if len(fixed):
-        columns=[c for c in ['candidate_id','pipeline','classifier','window','offset','bands','C','gamma'] if c in fixed]
-        params=fixed[columns].drop_duplicates()
-        params.to_csv(output/'parameter_combinations.csv',index=False)
-        report.add_html('<details><summary>Combinações · auditoria comum</summary>'+params.to_html(index=False)+'</details>','Apêndice · parâmetros')
-    links=[]
-    for result in results:
-        rid = html.escape(result["run_id"])
-        path = quote(result["run_id"], safe="")
-        status = html.escape(result.get("status", "ok"))
-        if (output / result["run_id"] / "report.html").is_file():
-            links.append(f'<li><a href="{path}/report.html">{rid}</a> · {status}</li>')
-        elif (output / result["run_id"] / "error_traceback.txt").is_file():
-            links.append(f'<li>{rid} · {status} · <a href="{path}/error_traceback.txt">Auditoria</a></li>')
-        else:
-            links.append(f'<li>{rid} · {status}</li>')
-    report.add_html('<ul>'+''.join(links)+'</ul>','Relatórios individuais')
-    report.save(output/'index.html')
-    (output/'comparison.html').write_text('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=index.html"><a href="index.html">Relatório geral</a>',encoding='utf-8')
+        subjects.append({"Sujeito": _link(subject, person_name), "Projeto": html.escape(project_label),
+                         "Sessões": str(len(session_rows)), "Blocos": str(len(person)),
+                         "Épocas aceitas": str(_trial_count(person))})
+    report.add_html(_overview_table(subjects), "Sujeitos e sessões")
+    report.add_html(
+        "<p>" + _link("Abrir comparação de grupo", "group.html") +
+        " · distribuições da acurácia balanceada (BACC) com um ponto por sujeito por combinação.</p>",
+        "Análise de grupo",
+    )
+    report.add_html(record_table(summary, compact=True, links=links), "Relatórios individuais", collapsible=True)
+    audit = [_link("Resultados por bloco", "comparison_runs.csv")]
+    if cv:
+        fixed = pd.concat(cv, ignore_index=True)
+        fixed.to_csv(output / "fixed_parameter_cv.csv", index=False)
+        fields = [c for c in ["candidate_id", "pipeline", "classifier", "window", "offset", "bands", "C", "gamma"]
+                  if c in fixed]
+        fixed[fields].drop_duplicates().to_csv(output / "parameter_combinations.csv", index=False)
+        audit += [_link("CV de seleção e folds", "fixed_parameter_cv.csv"),
+                  _link("Combinações · auditoria comum", "parameter_combinations.csv")]
+    report.add_html("<p>" + " · ".join(audit) + "</p>", "Arquivos de auditoria", collapsible=True)
+    report.save(output / "index.html")
+    (output / "comparison.html").write_text(
+        '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=index.html">'
+        '<a href="index.html">Relatório geral</a>', encoding="utf-8")
+
+
+def _score_models(part, field):
+    return part.groupby(["pipeline", "classifier"], sort=False)[field]
+
+
+def _draw_scores(ax, part, field, title, *, unit, chance=None):
+    names = []
+    for position, ((pipeline, model), data) in enumerate(_score_models(part, field)):
+        scores = data.to_numpy(float)
+        names.append(f"{pipeline.upper()} + {model}\nn={len(scores)}")
+        count = len(scores)
+        jitter = np.linspace(-.11, .11, count) if count > 1 else [0]
+        if count > 1:
+            ax.boxplot(scores, positions=[position], widths=.44, showfliers=False, manage_ticks=False)
+        ax.scatter(position + np.asarray(jitter), scores, color="#126180", s=18, zorder=3)
+    if chance is not None and pd.notna(chance):
+        ax.axhline(chance, color=".55", ls=":", lw=.9)
+    ax.set(title=title, ylim=(-.015, 1.025), ylabel=f"BACC por {unit}", xticks=range(len(names)),
+           xticklabels=names)
+    ax.tick_params(axis="x", labelsize=8, labelrotation=15)
+    ax.grid(axis="y", alpha=.2, linewidth=.7)
+
+
+def _plot_score_panels(report, cells, *, field, unit):
+    import matplotlib.pyplot as plt
+
+    for start in range(0, len(cells), 4):
+        chunk = cells[start:start + 4]
+        columns = min(2, len(chunk))
+        fig, axes = plt.subplots((len(chunk) + columns - 1) // columns, columns, squeeze=False,
+                                 figsize=(6.3 * columns, 3.6 * ((len(chunk) + columns - 1) // columns)),
+                                 layout="constrained")
+        for ax, (title, part, chance) in zip(axes.flat, chunk):
+            _draw_scores(ax, part, field, title, unit=unit, chance=chance)
+        for ax in list(axes.flat)[len(chunk):]:
+            ax.set_visible(False)
+        suffix = f" · painéis {start + 1}–{start + len(chunk)}" if len(cells) > 4 else ""
+        report.add_figure(fig, f"Distribuição por {unit}{suffix}")
+        plt.close(fig)
+
+
+def _cell_title(block, stage, protocol, evaluation, rest):
+    fields = [BLOCK_LABELS.get(block, block), STAGE_LABELS.get(stage, stage),
+              str(protocol), VALIDATION_LABELS.get(evaluation, evaluation)]
+    if isinstance(rest, str) and rest:
+        fields.append(f"repouso {rest}")
+    return " · ".join(value for value in fields[:2] if isinstance(value, str) and value) + "\n" + " · ".join(fields[2:])
+
+
+def _person_score_figures(report, performance):
+    values = performance.loc[performance.status.eq("ok")].copy()
+    if values.empty:
+        return
+    if "classifier" not in values:
+        values["classifier"] = "svm_rbf"
+    if "rest_reference" not in values:
+        values["rest_reference"] = ""
+    if "chance" not in values:
+        values["chance"] = np.nan
+    dimensions = ["block_type", "stage", "protocol", "validation", "rest_reference"]
+    report.add_html("<p>Cada ponto representa um bloco. A caixa marca Q25–Q75 e a linha central "
+                    "é a mediana. São reunidos somente blocos do mesmo tipo, modalidade, montagem, "
+                    "protocolo, origem de repouso e avaliação.</p>", "Comparação entre blocos")
+    for montage, subset in values.groupby("channel_layout", sort=False, dropna=False):
+        cells = [(_cell_title(*identity), part, part.chance.iloc[0])
+                 for identity, part in subset.groupby(dimensions, sort=False, dropna=False)]
+        first = len(report.items)
+        _plot_score_panels(report, cells, field="balanced_accuracy", unit="bloco")
+        title = f"Desempenho nos blocos deste sujeito · {montage}" if pd.notna(montage) and montage else "Desempenho nos blocos deste sujeito"
+        report.group_since(first, title, wide=("distribuição",))
 
 
 def group_comparison(output, performance):
-    """One equally weighted descriptive point per subject and compatible cell."""
-    import matplotlib.pyplot as plt
-
-    report = Report("Comparação de grupo · sujeitos")
+    """Use one equally weighted descriptive point per subject and compatible cell."""
+    report = Report("Comparação de grupo · sujeitos", navigation=report_navigation(group=True))
     report.add_html(
-        "<p>Cada ponto é a mediana das repetições e sessões de um sujeito na mesma combinação. "
-        "O losango é a mediana nos modelos com mais de um sujeito. A tabela por registro conserva os valores originais. "
-        "CV independente e transferência proxy aparecem em painéis distintos. Sem testes de significância.</p>",
-        "Resumo · unidade de comparação",
+        "<p>Cada ponto representa a mediana das sessões e repetições de um sujeito na mesma combinação. "
+        "A caixa marca Q25–Q75 e a linha central é a mediana entre sujeitos. "
+        "CV por bloco e transferência IM → online aparecem em painéis separados.</p>",
+        "Unidade de comparação",
     )
-    keys = ["project", "group", "channel_layout", "block_type", "stage", "protocol", "validation"]
     values = performance.loc[performance.status.eq("ok")].copy() if "status" in performance else pd.DataFrame()
-    if "classifier" not in values:
-        values["classifier"] = "svm_rbf"
-    cells = []
-    if not values.empty and set(keys).issubset(values):
-        for identity, part in values.groupby(keys, sort=False, dropna=False):
-            project, group, _, block, stage, protocol, evaluation = identity
-            subject_values = (part.groupby(["pipeline", "classifier", "subject"], as_index=False)
-                              .agg(BACC=("balanced_accuracy", "median"), registros=("run_id", "nunique")))
-            subject_values = subject_values.assign(**dict(zip(keys, identity)))
-            cells.append(subject_values)
-            models = list(subject_values.groupby(["pipeline", "classifier"], sort=False))
-            fig, ax = plt.subplots(figsize=(max(7, len(models) * 2), 4.5), layout="constrained")
-            for position, (_, model) in enumerate(models):
-                scores = model.BACC.to_numpy()
-                if len(scores) > 1:
-                    ax.boxplot(scores, positions=[position], widths=.36, showfliers=False)
-                jitter = np.linspace(-.11, .11, len(scores)) if len(scores) > 1 else [0]
-                ax.scatter(position + np.asarray(jitter), scores, color="#0072B2", zorder=3)
-                if len(scores) > 1:
-                    ax.scatter(position, np.median(scores), marker="D", color="#C54E18", zorder=4)
-            ax.set(ylim=(0, 1), ylabel="BACC por sujeito", xticks=range(len(models)),
-                   xticklabels=[f"{pipe.upper()} + {model}" for (pipe, model), _ in models])
-            name = {"Brasil": "BR", "Italia": "IT"}.get(project, project)
-            labels = [name, group, block, stage, protocol,
-                      {"nested_trial_cv": "CV por bloco", "prior_calibration_proxy": "Transferência proxy"}.get(evaluation, evaluation)]
-            report.add_figure(fig, " · ".join(str(value) for value in labels if value))
-            plt.close(fig)
-            report.add_html("<details><summary>Sujeitos, canais e número de registros</summary>"
-                            + subject_values.to_html(index=False, escape=True) + "</details>", "Auditoria do painel")
-    if cells:
-        pd.concat(cells, ignore_index=True).to_csv(output / "group_subject_scores.csv", index=False)
+    for field, default in [("classifier", "svm_rbf"), ("rest_reference", ""), ("chance", np.nan)]:
+        if field not in values:
+            values[field] = default
+    partitions = ["project", "group", "channel_layout"]
+    dimensions = ["block_type", "stage", "protocol", "validation", "rest_reference"]
+    subject_rows = []
+    if not values.empty and set(partitions + dimensions).issubset(values):
+        for (project, group, montage), subset in values.groupby(partitions, sort=False, dropna=False):
+            cells = []
+            for identity, part in subset.groupby(dimensions, sort=False, dropna=False):
+                subject_values = (part.groupby(["pipeline", "classifier", "subject"], as_index=False)
+                                  .agg(BACC=("balanced_accuracy", "median"), registros=("run_id", "nunique")))
+                subject_rows.append(subject_values.assign(project=project, group=group, channel_layout=montage,
+                                                           **dict(zip(dimensions, identity))))
+                cells.append((_cell_title(*identity), subject_values, part.chance.iloc[0]))
+            title = " · ".join(str(value) for value in [PROJECT_LABELS.get(project, project), group, montage]
+                               if pd.notna(value) and str(value))
+            first = len(report.items)
+            _plot_score_panels(report, cells, field="BACC", unit="sujeito")
+            report.group_since(first, title or "Comparações disponíveis", wide=("distribuição",))
+    if subject_rows:
+        pd.concat(subject_rows, ignore_index=True).to_csv(output / "group_subject_scores.csv", index=False)
+        details = " · " + _link("Valores por sujeito", "group_subject_scores.csv")
     else:
         report.add_html("<p>Nenhuma avaliação com BACC disponível para comparação.</p>", "Disponibilidade")
-    report.add_html('<p><a href="comparison_runs.csv">Resultados por registro</a> · <a href="index.html">Catálogo</a></p>',
-                    "Resultados")
+        details = ""
+    report.add_html("<p>" + _link("Resultados por registro", "comparison_runs.csv") + details + "</p>", "Auditoria",
+                    collapsible=True)
     report.save(output / "group.html")
 
 
@@ -410,27 +618,58 @@ def parameter_distribution(frame, protocol, classifier):
     return fig
 
 
-def record_table(frame, compact=False):
-    """Compact identity and essential QC; full rows remain in CSV/JSON."""
-    names={'project':'Projeto','subject':'Sujeito','session':'Sessão','block_type':'Bloco',
-           'run_id':'Registro','total_epochs':'Total','accepted_epochs':'Aceitas',
-            'rejected_epochs':'Rejeitadas', 'eligible_epochs':'Elegíveis', 'excluded_trials':'Não elegíveis',
-           'cycle':'Ciclo','cycle_proposal':'Ciclo proposto','order':'Ordem','repetition':'Repetição','stamp':'Aquisição',
-           'stage':'Etapa','feedback_condition':'Feedback','include':'Incluído','comment':'Comentário','reason':'Motivo',
-           'acquisition_status':'Integridade','interrupt_reason':'Interrupção','used_train_run_id':'IM usado',
-           'train_run_id':'IM revisado','train_proposal':'IM proposto','link_status':'Vínculo','analyses':'Análises',
-           'bad_channels' :'Excluídos','quality_flags':'Alertas','status':'Status'}
-    dashboard = {"project", "subject", "session", "run_id", "block_type", "status", "cycle",
-                 "total_epochs", "accepted_epochs", "rejected_epochs", "bad_channels", "quality_flags", "analyses"}
-    view = frame[[c for c in names if c in frame and (not compact or c in dashboard)]].copy()
-    if 'project' in view:
-        view['project']=view.project.replace({'Brasil':'BR','Italia':'IT'})
-    if 'analyses' in view:
-        view['analyses'] = view.analyses.map(lambda rows: ' · '.join(
+def record_table(frame, compact=False, links=None):
+    """Show essential results together and leave provenance in the expandable audit."""
+    if compact:
+        rows = []
+        for record in frame.to_dict("records"):
+            identifier = record.get("run_id", "")
+            block = record.get("block_type", "")
+            label = str(BLOCK_LABELS.get(block, block) or "Bloco")
+            stage = record.get("stage")
+            if stage in STAGE_LABELS:
+                label += f" · {STAGE_LABELS[stage]}"
+            if identifier in (links or {}):
+                href, suffix = links[identifier]
+                block_cell = _link(label + suffix, href, title=identifier)
+            else:
+                block_cell = html.escape(label)
+            stamp = str(record.get("stamp") or "—")
+            formatted = re.match(r"^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", stamp)
+            if formatted:
+                year, month, day, hour, minute, second = formatted.groups()
+                stamp = f"{day}/{month}/{year} · {hour}:{minute}:{second}"
+            accepted, total = record.get("accepted_epochs"), record.get("total_epochs")
+            epochs = f"{accepted}/{total}" if pd.notna(accepted) and accepted != "" and total not in ("", 0) else "—"
+            integrity = record.get("marker_status") or record.get("acquisition_status") or "—"
+            status = record.get("status", "—")
+            rows.append({"Sujeito / sessão": html.escape(f"{record.get('subject', '—')} / {record.get('session', '—')}"),
+                         "Bloco": block_cell,
+                         "Horário": html.escape(stamp),
+                         "Épocas aceitas": html.escape(epochs),
+                         "Integridade": html.escape(str(integrity)),
+                         "Resultado": html.escape(str(status))})
+        return _overview_table(rows)
+
+    names = {"project": "Projeto", "subject": "Sujeito", "session": "Sessão", "block_type": "Bloco",
+             "run_id": "Registro", "total_epochs": "Total", "accepted_epochs": "Aceitas",
+             "rejected_epochs": "Rejeitadas", "eligible_epochs": "Elegíveis", "excluded_trials": "Não elegíveis",
+             "cycle": "Ciclo", "cycle_proposal": "Ciclo proposto", "order": "Ordem", "repetition": "Repetição",
+             "stamp": "Aquisição", "stage": "Modalidade", "feedback_condition": "Feedback", "include": "Incluído",
+             "comment": "Comentário", "reason": "Motivo", "acquisition_status": "Integridade",
+             "marker_status": "Marcadores", "interrupt_reason": "Interrupção", "used_train_run_id": "IM usado",
+             "train_run_id": "IM revisado", "train_proposal": "IM proposto", "link_status": "Vínculo",
+             "analyses": "Análises", "bad_channels": "Excluídos", "quality_flags": "Alertas", "status": "Status"}
+    view = frame[[c for c in names if c in frame]].copy()
+    if "project" in view:
+        view["project"] = view.project.replace(PROJECT_LABELS)
+    if "stage" in view:
+        view["stage"] = view.stage.replace(STAGE_LABELS)
+    if "analyses" in view:
+        view["analyses"] = view.analyses.map(lambda rows: " · ".join(
             f"{item['análise']}: {item['resultado']}" for item in rows) if isinstance(rows, list) else rows)
-    if 'run_id' in view:
-        view['run_id']=view.run_id.map(lambda rid:str(rid).rsplit('__',1)[-1])
-    for column in ['bad_channels','quality_flags']:
+    for column in ["bad_channels", "quality_flags"]:
         if column in view:
-            view[column]=view[column].map(lambda value: ', '.join(map(str,value)) or '—' if isinstance(value,(list,tuple)) else value)
-    return view.rename(columns=names).to_html(index=False,escape=True)
+            view[column] = view[column].map(lambda value: ", ".join(map(str, value)) or "—"
+                                            if isinstance(value, (list, tuple)) else value)
+    return view.rename(columns=names).to_html(index=False, escape=True, na_rep="—")

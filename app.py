@@ -157,7 +157,8 @@ with tab_results:
                             archive.write(artifact, artifact.relative_to(output))
                 return bundle.getvalue()
 
-            st.download_button("Baixar batch completo (ZIP com relatórios e auditoria)", make_bundle,
+            st.caption("Para navegar por grupo, sujeito e bloco, extraia o ZIP e abra index.html.")
+            st.download_button("Baixar catálogo completo (ZIP)", make_bundle,
                                "relatorios.zip", "application/zip")
             group = output / "group.html"
             if group.exists():
