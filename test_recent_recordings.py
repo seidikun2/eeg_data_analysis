@@ -175,3 +175,75 @@ def test_index_resolves_colliding_ids_by_path_and_scopes_imported_training_links
     assert refreshed.run_id.to_dict() == indexed.run_id.to_dict()
     assert refreshed.train_run_id.to_dict() == indexed.train_run_id.to_dict()
     assert len(read_control(control)) == 6
+
+
+def test_index_follows_unique_moved_recording_but_keeps_ambiguous_paths(tmp_path):
+    import shutil
+
+    root = tmp_path / "dados"
+    control = synthetic(root, n=4)
+    indexed = pd.read_csv(control, keep_default_na=False, dtype=str)
+    signal = root / indexed.signal_path.iloc[0]
+    marker = root / indexed.marker_path.iloc[0]
+    old = indexed.iloc[0]
+    indexed["comment"] = "curadoria na origem"
+    indexed.to_csv(control, index=False)
+
+    first, second = signal.parent / "export_1", signal.parent / "export_2"
+    first.mkdir()
+    second.mkdir()
+    for path in (signal, marker):
+        path.rename(first / path.name)
+        shutil.copyfile(first / path.name, second / path.name)
+
+    ambiguous = scan(root, control)
+    assert len(ambiguous) == 3
+    assert not ambiguous.loc[ambiguous.run_id.eq(old.run_id), "available"].item()
+
+    # Start from the old index with a single destination for the moved pair.
+    shutil.rmtree(second)
+    indexed.to_csv(control, index=False)
+    moved = scan(root, control)
+    assert len(moved) == 1
+    assert moved.run_id.item() == old.run_id
+    assert moved.previous_signal_path.item() == old.signal_path
+    assert moved.comment.item() == "curadoria na origem"
+    assert moved.available.item() and moved.include.item()
+    assert moved.marker_path.item() == (first / marker.name).relative_to(root).as_posix()
+
+
+def test_batch_reports_missing_signal_and_markers_without_processing(tmp_path, monkeypatch, capsys):
+    import shutil
+    import analyze
+
+    root = tmp_path / "dados"
+    control = synthetic(root, n=4)
+    shutil.copytree(root / "AB01", root / "CD02")
+    shutil.copytree(root / "AB01", root / "EF03")
+    indexed = scan(root, control)
+    indexed["include"] = True
+    indexed.to_csv(control, index=False)
+    (root / indexed.loc[indexed.subject.eq("AB01"), "signal_path"].item()).unlink()
+    (root / indexed.loc[indexed.subject.eq("CD02"), "marker_path"].item()).unlink()
+    calls = []
+
+    def analyze_present(root, row, cfg, directory, mode, detailed, protocols, included, compare, cache):
+        calls.append(row.subject)
+        assert included.subject.tolist() == ["EF03"]
+        return {"run_id": row.run_id, "project": row.project, "group": row.group, "subject": row.subject,
+                "session": row.session, "block_type": row.block_type, "status": "ok"}
+
+    monkeypatch.setattr(analyze, "analyze_run", analyze_present)
+    output = tmp_path / "report"
+    results = batch(root, control, output, quick_config(), mode="ephys")
+    assert calls == ["EF03"]
+    unavailable = pd.read_csv(output / "unavailable_control.csv", keep_default_na=False).set_index("subject")
+    assert unavailable.loc["AB01", "missing_signal_path"]
+    assert unavailable.loc["CD02", "missing_marker_path"]
+    assert sorted(result["subject"] for result in results if result.get("missing_files")) == ["AB01", "CD02"]
+    page = (output / "index.html").read_text()
+    assert "unavailable_control.csv" in page and "Indisponível: arquivo ausente" in page
+    captured = capsys.readouterr()
+    assert "2 de 3 registros incluídos" in captured.out
+    assert "Traceback" not in captured.err
+    assert pd.read_csv(control).include.all()

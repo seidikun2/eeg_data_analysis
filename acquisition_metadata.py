@@ -39,7 +39,7 @@ PRESENTATION = (
     "stamp", "order", "cycle", "repetition", "comment", "feedback_condition",
     "include", "reason", "train_run_id", "train_proposal", "link_status", "cycle_proposal",
     "started_at", "ended_at", "acquisition_status", "interrupt_reason", "group", "stage",
-    "source_run_id", "unresolved_train_run_id",
+    "source_run_id", "unresolved_train_run_id", "previous_signal_path",
 )
 ACQUISITION_FIELDS = (
     *EDITABLE, "cap", "age", "sex", "laterality", "collection_date", "experimenter",

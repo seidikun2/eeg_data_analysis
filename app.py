@@ -167,6 +167,9 @@ with tab_results:
                 st.caption(result["run_id"])
                 if result.get("comment"):
                     st.text(result["comment"])
+                if result.get("missing_files"):
+                    st.warning(result["status"])
+                    continue
                 if result["status"] != "ok":
                     st.error(result["status"])
                     continue

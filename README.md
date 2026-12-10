@@ -90,7 +90,12 @@ de cada `*_signal_*.csv`. A tabela pode estar na raiz dos dados ou na subpasta d
 A importação associa o registro por caminho, mantém o identificador de origem, registra condição
 de feedback, etapa, horários, integridade, interrupções e comentário, e mantém campos adicionais
 do catálogo. Em conflitos iniciais de comentário, vale o mais recente segundo `comment_updated_at`.
-Uma atualização mantém as decisões da tabela local e marca arquivos ausentes como indisponíveis.
+Uma atualização preserva a curadoria e vincula arquivos movidos quando existe um único
+candidato com o mesmo nome dentro do mesmo projeto, grupo, sujeito e sessão. Alterações
+de caminho ficam registradas em `previous_signal_path`. O batch confere o par sinal/marcadores
+no disco antes de começar e lista os registros incluídos com arquivos ausentes em
+`unavailable_control.csv`. O catálogo indica a indisponibilidade e reúne as análises
+dos registros com arquivos presentes.
 Registros sem decisão de inclusão começam excluídos. IDs de trials começam em zero.
 
 A sessão é organizada por projeto → sujeito → sessão → ciclo → bloco → repetição/registro.

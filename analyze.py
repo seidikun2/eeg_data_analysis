@@ -754,6 +754,23 @@ def estimate_seconds(count,cfg,mode,protocols=None,compare=False):
     return count*(20 if mode!='classification' else 2)+count*classification
 
 
+def missing_recording_files(root, row):
+    missing = {}
+    for column in ("signal_path", "marker_path"):
+        path = str(row.get(column, ""))
+        if not path.strip() or not (root / path).is_file():
+            missing[column] = path
+    return missing
+
+
+def unavailable_result(row, missing):
+    labels = {"signal_path": "sinal", "marker_path": "marcadores"}
+    files = ", ".join(labels[column] for column in missing)
+    return dict(project=row.project, run_id=row.run_id, subject=row.subject, session=row.session,
+                block_type=row.block_type, **{field: row.get(field, "") for field in PRESENTATION},
+                status=f"Indisponível: arquivo ausente ({files})", missing_files=missing)
+
+
 def batch(root, control, output, cfg, subjects=None, sessions=None, blocks=None, runs=None,
           mode="both", detailed=False, protocols=None, compare=False, progress=None, projects=None, cache_dir=None, force=False):
     selected = selection(control, subjects, sessions, blocks, runs, projects)
@@ -764,6 +781,18 @@ def batch(root, control, output, cfg, subjects=None, sessions=None, blocks=None,
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists() and any(destination.iterdir()):
         raise FileExistsError(f"Escolha uma nova pasta de execução: {destination}")
+    root = Path(root)
+    missing = {row.run_id: files for _, row in included.iterrows()
+               if (files := missing_recording_files(root, row))}
+    unavailable = [unavailable_result(row, missing[row.run_id]) for _, row in selected.iterrows()
+                   if row.run_id in missing]
+    selected = selected.assign(available=~selected.run_id.isin(missing))
+    available = selected.loc[selected.available]
+    included = included.loc[~included.run_id.isin(missing)].assign(available=True)
+    if unavailable:
+        print(f"{len(unavailable)} de {len(selected)} registros incluídos estão sem o par de arquivos. "
+              f"Serão analisados os {len(available)} disponíveis. Consulte unavailable_control.csv no relatório.",
+              flush=True)
     cache = Checkpoints(cache_dir or destination.parent / ".checkpoints", force)
     with tempfile.TemporaryDirectory(prefix=".pending-report-", dir=destination.parent) as temp:
         output = Path(temp) / "catalog"
@@ -771,14 +800,15 @@ def batch(root, control, output, cfg, subjects=None, sessions=None, blocks=None,
         table = read_control(control)
         excluded = table.loc[~truth(table.include)].merge(
             selected[SESSION_KEYS].drop_duplicates(), on=SESSION_KEYS, how="inner")
-        results = build_catalog(root, selected, included, output, cfg, mode, detailed, protocols,
-                                compare, progress, cache, excluded)
+        selected.to_csv(output / "selected_control.csv", index=False)
+        results = build_catalog(root, available, included, output,
+                                cfg, mode, detailed, protocols, compare, progress, cache, excluded, unavailable)
         output.rename(destination)
     return results
 
 
-def build_catalog(root, selected, included, output, cfg, mode, detailed, protocols, compare, progress, cache, excluded):
-    selected.to_csv(output / "selected_control.csv", index=False)
+def build_catalog(root, selected, included, output, cfg, mode, detailed, protocols, compare, progress, cache,
+                  excluded, unavailable):
     results = []
     started=time.monotonic()
     print(f"Estimativa inicial: ~{estimate_seconds(len(selected),cfg,mode,protocols,compare)/60:.1f} min (heurística; duração e canais alteram o custo).",flush=True)
@@ -791,17 +821,31 @@ def build_catalog(root, selected, included, output, cfg, mode, detailed, protoco
         try:
             results.append(analyze_run(root, row, cfg, output / row.run_id, mode, detailed, protocols, included, compare, cache))
         except Exception as exc:
-            traceback.print_exc()
-            folder = output / row.run_id
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "error_traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
-            results.append(dict(project=row.get("project","Brasil"), run_id=row.run_id, subject=row.subject, session=row.session,
-                                block_type=row.block_type, **{field: row.get(field, "") for field in PRESENTATION},
-                                status=f"{type(exc).__name__}: {exc}"))
+            files = missing_recording_files(root, row) if isinstance(exc, FileNotFoundError) else {}
+            if files:
+                unavailable.append(unavailable_result(row, files))
+                results.append(unavailable[-1])
+            else:
+                traceback.print_exc()
+                folder = output / row.run_id
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "error_traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
+                results.append(dict(project=row.get("project","Brasil"), run_id=row.run_id, subject=row.subject, session=row.session,
+                                    block_type=row.block_type, **{field: row.get(field, "") for field in PRESENTATION},
+                                    status=f"{type(exc).__name__}: {exc}"))
         finally:
             plt.close("all")
         print(f"Bloco {position + 1}/{len(selected)} · {results[-1]['status']} · "
               f"{time.monotonic() - block_started:.1f} s", flush=True)
+    if unavailable:
+        returned = {row["run_id"] for row in results}
+        results.extend(row for row in unavailable if row["run_id"] not in returned)
+        pd.DataFrame([
+            {**{field: row[field] for field in ("run_id", "project", "group", "subject", "session", "status")},
+             "missing_signal_path": row["missing_files"].get("signal_path", ""),
+             "missing_marker_path": row["missing_files"].get("marker_path", "")}
+            for row in unavailable
+        ]).to_csv(output / "unavailable_control.csv", index=False)
     with running_stage("Geração do catálogo e comparações"):
         batch_comparison(output, results, excluded.to_dict("records"))
     (output / "batch_results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False))
@@ -853,8 +897,12 @@ def main():
                         args.blocks, args.runs, args.mode, args.command == "report", args.protocols, args.compare_pipelines,
                         cache_dir=args.cache_dir or args.output / ".checkpoints", force=args.force)
         print(f"Relatórios: {output.resolve()}")
-        if any(r["status"] != "ok" or any(m["status"].startswith("Erro") for m in r.get("classification", []))
-               or any(a["resultado"].startswith("erro") for a in r.get("analyses", [])) for r in results):
+        if not any(r["status"] == "ok" for r in results) or any(
+            (r["status"] != "ok" and not r.get("missing_files"))
+            or any(m["status"].startswith("Erro") for m in r.get("classification", []))
+            or any(a["resultado"].startswith("erro") for a in r.get("analyses", []))
+            for r in results
+        ):
             raise SystemExit(1)
 
 

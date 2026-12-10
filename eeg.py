@@ -83,6 +83,34 @@ def save_table(frame, path):
         temp.unlink(missing_ok=True)
 
 
+def relocate_index_paths(root, by_path, signals):
+    """Match moved recordings only when name and session identity are unambiguous."""
+    from collections import defaultdict
+    from acquisition_metadata import path_identity
+
+    def identity(path):
+        return project_name(path), *path_identity(path), Path(path).name
+
+    live, missing = defaultdict(list), defaultdict(list)
+    for signal in signals:
+        relative = signal.relative_to(root).as_posix()
+        live[identity(relative)].append(relative)
+    for path in by_path:
+        if not (root / path).is_file():
+            missing[identity(path)].append(path)
+    for key, previous_paths in missing.items():
+        candidates = live.get(key, [])
+        _, _, subject, session, _ = key
+        if "UNKNOWN" in (subject, session) or len(previous_paths) != 1 or len(candidates) != 1:
+            continue
+        previous, current = previous_paths[0], candidates[0]
+        if current in by_path:
+            continue
+        row = by_path.pop(previous)
+        row.pop("marker_path", None)
+        by_path[current] = {**row, "signal_path": current, "previous_signal_path": previous}
+
+
 def scan(root, control):
     from acquisition_metadata import (
         EDITABLE, acquisition_rows, assign_run_ids, block_type, group_from_path, leg_stage,
@@ -101,9 +129,11 @@ def scan(root, control):
         if key in by_path:
             raise ValueError(f"Arquivo repetido na tabela de controle: {key}")
         by_path[key] = {**previous, "signal_path": key}
+    signals = sorted(path for path in root.rglob("*_signal_*.csv") if path.is_file())
+    relocate_index_paths(root, by_path, signals)
     rows = []
     seen_old = set()
-    for signal in sorted(root.rglob("*_signal_*.csv")):
+    for signal in signals:
         relative = signal.relative_to(root).as_posix()
         parts = signal.relative_to(root).parts
         project = project_name(relative)

@@ -361,12 +361,13 @@ def batch_comparison(output, results, excluded=()):
                "bad_channels", "quality_flags", "analyses"]
     summary = pd.DataFrame([{k: r.get(k, "Brasil" if k == "project" else "") for k in columns} for r in results],
                            columns=columns)
-    if excluded:
-        from acquisition_metadata import chronological
+    from acquisition_metadata import chronological
 
+    if excluded:
         context = pd.DataFrame([{**{k: row.get(k, "") for k in columns}, "status": "Excluído pela curadoria"}
                                 for row in excluded])
-        summary = chronological(pd.concat([summary, context], ignore_index=True))
+        summary = pd.concat([summary, context], ignore_index=True)
+    summary = chronological(summary)
     links = _results_links(output, summary)
     rows, erd, cv = [], [], []
     for result in results:
@@ -452,6 +453,8 @@ def batch_comparison(output, results, excluded=()):
     )
     report.add_html(record_table(summary, compact=True, links=links), "Relatórios individuais", collapsible=True)
     audit = [_link("Resultados por bloco", "comparison_runs.csv")]
+    if (output / "unavailable_control.csv").is_file():
+        audit.append(_link("Registros com arquivos ausentes", "unavailable_control.csv"))
     if cv:
         fixed = pd.concat(cv, ignore_index=True)
         fixed.to_csv(output / "fixed_parameter_cv.csv", index=False)
